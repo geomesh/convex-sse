@@ -7,24 +7,27 @@ on:
       - "packages/client/package.json"
   workflow_dispatch:
 
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
 permissions:
   contents: read
   id-token: write
 
-concurrency:
-  group: publish-client
-  cancel-in-progress: false
-
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
 
       - name: Setup Node
         uses: actions/setup-node@v6
@@ -32,14 +35,14 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
 
-      - name: Install
+      - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Lint
+      - name: Check formatting and lint
         run: bun run check
+
+      - name: Type-check
+        run: bun run typecheck
 
       - name: Test
         run: bun run test
@@ -47,15 +50,15 @@ jobs:
       - name: Build client
         run: bun run build
 
-      - name: Publish if the version changed
+      # npm trusts this file by name; publishing from another workflow is refused.
+      - name: Publish client when npm does not have its version
         working-directory: packages/client
         run: |
           name=$(jq -r .name package.json)
-          local=$(jq -r .version package.json)
-          remote=$(npm view "$name" version 2>/dev/null || echo "")
-          if [ "$local" != "$remote" ]; then
-            echo "Publishing $name@$local"
-            npm publish --access public --provenance
+          version=$(jq -r .version package.json)
+          versions=$(npm view "$name" versions --json)
+          if echo "$versions" | jq -e --arg version "$version" '[.] | flatten | index($version) != null' > /dev/null; then
+            echo "Skipping $name@$version (already published)"
           else
-            echo "Skipping $name@$local (already published)"
+            npm publish --access public --provenance
           fi

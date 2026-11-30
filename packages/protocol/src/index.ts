@@ -1,4 +1,4 @@
-export { isBackendAllowed, isOriginAllowed, parseList } from "./allowlist";
+export { isBackendAllowed, parseList } from "./allowlist";
 export {
   SessionBridge,
   type SessionBridgeOptions,

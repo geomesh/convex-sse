@@ -1,7 +1,7 @@
 // Drive a real Convex client against a real deployment, natively (control) or
 // through the SSE proxy, to confirm a live query resolves over the tunnel.
 // Uses the built bundle, so run `bun run build` first.
-//   CONVEX_URL=https://<deployment>.convex.cloud node run.mjs [native|proxy]
+//   CONVEX_URL=https://<app>.convex.geomesh.de node run.mjs [native|proxy]
 import { ConvexClient } from "convex/browser";
 import { anyApi } from "convex/server";
 import { EventSource } from "eventsource";
@@ -10,10 +10,10 @@ import { createProxiedWebSocketClass } from "../packages/client/dist/index.js";
 const transport = process.argv[2] ?? "proxy";
 const convexUrl = process.env.CONVEX_URL;
 const proxyUrl = process.env.PROXY_URL ?? "http://127.0.0.1:8787";
-const query = process.env.QUERY ?? "categories:list";
+const query = process.env.QUERY ?? "taxonomy:list";
 
 if (!convexUrl) {
-  console.error("set CONVEX_URL to a Convex deployment, e.g. https://<name>.convex.cloud");
+  console.error("set CONVEX_URL to a Convex deployment, e.g. https://<app>.convex.geomesh.de");
   process.exit(64);
 }
 

@@ -1,8 +1,8 @@
 import { env, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-// Any *.convex.cloud host satisfies the worker's default ALLOWED_BACKENDS allowlist.
-const BACKEND = "wss://echo.convex.cloud/api/1.38.0/sync";
+// wrangler.jsonc allows *.convex.geomesh.de.
+const BACKEND = "wss://echo.convex.geomesh.de/api/1.38.0/sync";
 
 // Stand in for the upstream Convex deployment: intercept the DO's outbound
 // `fetch(Upgrade)` and return a 101 + WebSocketPair that echoes text frames.
@@ -83,9 +83,24 @@ describe("worker routing", () => {
 
   it("rejects a backend outside the allowlist with 403", async () => {
     const res = await SELF.fetch(
-      "https://proxy.example/sse?sessionId=a&backend=wss%3A%2F%2Fevil.example.com",
+      "https://proxy.example/sse?sessionId=a&backend=wss%3A%2F%2Fhappy.convex.cloud%2Fapi%2F1.38.0%2Fsync",
     );
     expect(res.status).toBe(403);
+  });
+
+  it("rejects every backend when the allowlist is missing", async () => {
+    const allowed = env.ALLOWED_BACKENDS;
+    env.ALLOWED_BACKENDS = undefined;
+    try {
+      for (const backend of [BACKEND, "wss://happy.convex.cloud/api/1.38.0/sync"]) {
+        const res = await SELF.fetch(
+          `https://proxy.example/sse?sessionId=a&backend=${encodeURIComponent(backend)}`,
+        );
+        expect(res.status).toBe(403);
+      }
+    } finally {
+      env.ALLOWED_BACKENDS = allowed;
+    }
   });
 
   it("rejects /sse missing params with 400", async () => {
@@ -96,6 +111,22 @@ describe("worker routing", () => {
   it("rejects /send without a session id with 400", async () => {
     const res = await SELF.fetch("https://proxy.example/send", { method: "POST" });
     expect(res.status).toBe(400);
+  });
+});
+
+describe("upstream", () => {
+  it("does not follow redirects away from the allowed backend", async () => {
+    const fetched = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 302, headers: { location: "https://x" } }));
+    const sse = await sessionStub("redirect").fetch(
+      `https://do/sse?sessionId=redirect&backend=${BACKEND}`,
+    );
+    const events = readEvents(sse);
+    expect((await events.next()).type).toBe("open");
+    expect((await events.next()).type).toBe("up_close");
+    expect(fetched.mock.calls[0]?.[1]).toMatchObject({ redirect: "manual" });
+    await events.cancel();
   });
 });
 
@@ -274,46 +305,14 @@ describe("full worker path", () => {
     await events.cancel();
   });
 
-  it("403s a disallowed Origin once ALLOWED_ORIGINS is configured", async () => {
-    const prev = env.ALLOWED_ORIGINS;
-    env.ALLOWED_ORIGINS = "https://app.example";
-    try {
-      const res = await SELF.fetch(
-        `https://proxy.example/sse?sessionId=o&backend=${encodeURIComponent(BACKEND)}`,
-        { headers: { origin: "https://evil.example" } },
-      );
-      expect(res.status).toBe(403);
-    } finally {
-      env.ALLOWED_ORIGINS = prev;
-    }
-  });
-
-  it("never 403s a no-Origin request or /health, even with ALLOWED_ORIGINS configured", async () => {
-    mockUpstreamEcho();
-    const prev = env.ALLOWED_ORIGINS;
-    env.ALLOWED_ORIGINS = "https://app.example";
-    try {
-      const sse = await SELF.fetch(
-        `https://proxy.example/sse?sessionId=no-origin&backend=${encodeURIComponent(BACKEND)}`,
-      );
-      expect(sse.status).toBe(200);
-      await sse.body?.cancel();
-      const health = await SELF.fetch("https://proxy.example/health", {
-        headers: { origin: "https://evil.example" },
-      });
-      expect(health.status).toBe(200);
-    } finally {
-      env.ALLOWED_ORIGINS = prev;
-    }
-  });
-
-  it("allows any Origin under the default wildcard ALLOWED_ORIGINS", async () => {
+  it("allows any Origin", async () => {
     mockUpstreamEcho();
     const sse = await SELF.fetch(
       `https://proxy.example/sse?sessionId=wild&backend=${encodeURIComponent(BACKEND)}`,
       { headers: { origin: "https://anything.example" } },
     );
     expect(sse.status).toBe(200);
+    expect(sse.headers.get("access-control-allow-origin")).toBe("*");
     await sse.body?.cancel();
   });
 });

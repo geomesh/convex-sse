@@ -1,46 +1,49 @@
 name: Deploy proxy to Cloudflare Workers
 
 on:
+  pull_request:
   push:
     branches: [main]
-    paths:
-      - "proxy/**"
-      - "packages/protocol/**"
-      - "bun.lock"
-      - ".github/workflows/deploy.yml"
   workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
-concurrency:
-  group: deploy-proxy
-  cancel-in-progress: true
-
 jobs:
   deploy:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
 
-      - name: Install
+      - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Lint
+      - name: Check formatting and lint
         run: bun run check
+
+      - name: Type-check
+        run: bun run typecheck
 
       - name: Test
         run: bun run test
 
-      - name: Deploy
+      - name: Build client
+        run: bun run build
+
+      - name: Deploy proxy to Cloudflare Workers
+        if: github.ref == 'refs/heads/main'
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
