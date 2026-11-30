@@ -3,21 +3,24 @@ const PROXY_REST_MS = 60_000;
 
 export interface PathMemory {
   proxyPreferred(): boolean;
-  proxyRests(): boolean;
+  proxyRestMs(): number;
+  proxyRacesLate(): boolean;
   nativeAnswered(): void;
   nativeEndedSilent(): void;
   nativeWentQuiet(): void;
   proxyAnswered(outranNative: boolean): void;
-  proxyEndedSilent(): void;
-  proxyBroke(): void;
+  proxyFailed(afterOutrunningNative: boolean): void;
+  proxyDropped(): void;
 }
 
 export function createPathMemory(retryNativeAfterMs: number): PathMemory {
   let proxyPreferredUntil = 0;
   let proxyRestsUntil = 0;
+  let proxyRacesLateUntil = 0;
   let silentNativeEnds = 0;
 
-  const proxyRests = (): boolean => Date.now() < proxyRestsUntil;
+  const proxyRestMs = (): number => Math.max(0, proxyRestsUntil - Date.now());
+  const proxyRests = (): boolean => proxyRestMs() > 0;
   const preferProxy = (): void => {
     if (proxyRests()) return;
     proxyPreferredUntil = Date.now() + retryNativeAfterMs;
@@ -26,11 +29,14 @@ export function createPathMemory(retryNativeAfterMs: number): PathMemory {
 
   return {
     proxyPreferred: () => Date.now() < proxyPreferredUntil,
-    proxyRests,
+    proxyRestMs,
+    proxyRacesLate: () => Date.now() < proxyRacesLateUntil,
     nativeAnswered: () => {
       silentNativeEnds = 0;
     },
     nativeEndedSilent: () => {
+      // While the proxy is down too, a failure says nothing about which path is the better one.
+      if (proxyRests()) return;
       silentNativeEnds += 1;
       if (silentNativeEnds >= SILENT_NATIVE_ENDS_BEFORE_PROXY) preferProxy();
     },
@@ -39,13 +45,14 @@ export function createPathMemory(retryNativeAfterMs: number): PathMemory {
       proxyRestsUntil = 0;
       if (outranNative) preferProxy();
     },
-    proxyEndedSilent: () => {
+    proxyFailed: (afterOutrunningNative) => {
       proxyPreferredUntil = 0;
       proxyRestsUntil = Date.now() + PROXY_REST_MS;
-      // With both paths down the network is, and that says nothing against the native one.
       silentNativeEnds = 0;
+      // Racing again at once would take the connection from a slow native path and fail the same way.
+      if (afterOutrunningNative) proxyRacesLateUntil = proxyRestsUntil;
     },
-    proxyBroke: () => {
+    proxyDropped: () => {
       proxyPreferredUntil = 0;
     },
   };

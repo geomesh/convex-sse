@@ -68,7 +68,7 @@ describe("createConvexWebSocket", () => {
     expect(events).toEqual(["close"]);
   });
 
-  it("leaves a proxy that hears the backend but cannot send to it", async () => {
+  it("rests a proxy that answered and then cannot send", async () => {
     vi.useFakeTimers();
     const streams: { onmessage: ((event: { data: string }) => void) | null }[] = [];
     const EventSourceCtor = class {
@@ -81,12 +81,13 @@ describe("createConvexWebSocket", () => {
     const deliver = (event: ServerEvent) =>
       streams[0]?.onmessage?.({ data: JSON.stringify(event) });
     const { opened, options } = setup();
+    let posts = 0;
     const Socket = createConvexWebSocket({
       ...options,
       search: "",
       proxiedDeps: {
         EventSourceCtor,
-        fetch: (async () => ({ ok: false, status: 503 })) as unknown as typeof fetch,
+        fetch: (async () => ({ ok: posts++ === 0, status: 503 })) as unknown as typeof fetch,
       },
     });
     if (!Socket) throw new Error("expected a constructor");
@@ -99,6 +100,9 @@ describe("createConvexWebSocket", () => {
     deliver({ type: "up_open" });
     deliver({ type: "msg", data: '{"type":"Ping"}' });
     socket.send('{"type":"Connect"}');
+    await vi.advanceTimersByTimeAsync(0);
+    deliver({ type: "msg", data: '{"type":"Transition"}' });
+    socket.send('{"type":"Mutation"}');
     await vi.advanceTimersByTimeAsync(0);
     expect(events).toEqual(["open", "close:1006"]);
 

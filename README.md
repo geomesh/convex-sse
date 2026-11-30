@@ -88,28 +88,34 @@ How a connection is chosen:
   ends as failed and Convex retries.
 - If a connection opens but the backend says nothing within `firstFrameTimeoutMs`
   (default 20 s) of the first frame sent, it is closed with code 4000 so that
-  Convex reconnects. This only happens while there is another path to try: not
-  with a forced path, and not on the native path while the proxy is at rest.
+  Convex reconnects. This only happens while there is another path worth
+  trying: not with a forced path, not on the proxy when the native path has just
+  failed in the same attempt, and on the native path only once a proxy at rest
+  has finished resting.
 
 Which path the next connection starts on depends on where the backend actually
 answered:
 
 - An answer is any frame from the backend other than its keep-alive ping, which
   it sends every 15 s whether or not it hears this side.
-- A close frame from the backend also shows that the native path reaches it.
+- A close frame from the backend also shows that a path reaches it.
 - New attempts start on the proxy for `retryNativeAfterMs` (default 5 minutes)
   once the backend has answered through a proxy that outran the native path, a
   native connection opened and answered nothing, or two native attempts in a row
   ended before the backend said anything. A connection already running on the
   proxy stays there until it drops.
-- A proxy attempt that ends before the backend answered drops that preference
-  and puts the proxy at rest for a minute. At rest it is still tried when the
-  native path is refused, but it is not preferred, it is not started beside a
-  slow native connection, and a quiet native connection is not cut short for it.
-  An answer through the proxy ends the rest early.
-- A proxy connection that had answered and then breaks, other than by Convex
-  closing it, also drops the preference, so the next attempt tries the native
-  path again.
+- A proxy attempt that ends before the backend answered, or whose send fails
+  at any time, drops that preference and puts the proxy at rest for a minute. At
+  rest it is still tried when the native path is refused or slow, but it is not
+  preferred, and a quiet native connection is not cut short for it. An answer
+  through the proxy ends the rest early.
+- A proxy that failed after it had outrun a native connection is, for that
+  minute, started beside a slow native connection only after four times
+  `openTimeoutMs`, so that it cannot take the connection and fail the same way.
+- A proxy connection that had answered and then drops for another reason loses
+  the preference without a rest, so the next attempt tries the native path first
+  again. Convex closing it, or the backend closing it with a close frame, changes
+  nothing.
 
 Force a path while testing with `?transport=proxy` or `?transport=native`.
 
@@ -128,7 +134,9 @@ Force a path while testing with `?transport=proxy` or `?transport=native`.
   - `connectTimeoutMs?: number` is how long an attempt may go without either
     path opening (default 30000).
   - `firstFrameTimeoutMs?: number` is how long an opened connection may take to
-    answer the first frame (default 20000).
+    answer the first frame (default 20000). A backend that needs longer for its
+    first reply is cut once on each path before it is left alone, so raise this
+    for such a backend.
   - `retryNativeAfterMs?: number` is how long new attempts start on the proxy
     once it is preferred (default 300000).
   - `nativeWebSocket?: typeof WebSocket` replaces the global `WebSocket`.
