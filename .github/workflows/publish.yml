@@ -1,4 +1,4 @@
-name: Publish client to npm
+name: Publish
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
   id-token: write
 
 concurrency:
-  group: publish-client
+  group: publish
   cancel-in-progress: false
 
 jobs:
@@ -20,41 +20,24 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Node
-        uses: actions/setup-node@v6
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.0
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+      - run: bun install --frozen-lockfile
+      - run: bun run build
 
-      - name: Install
-        run: bun install --frozen-lockfile
-
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Lint
-        run: bun run check
-
-      - name: Test
-        run: bun run test
-
-      - name: Build client
-        run: bun run build
-
-      - name: Publish if the version changed
+      - name: Publish the client when its version changed
         working-directory: packages/client
         run: |
           name=$(jq -r .name package.json)
           local=$(jq -r .version package.json)
           remote=$(npm view "$name" version 2>/dev/null || echo "")
           if [ "$local" != "$remote" ]; then
-            echo "Publishing $name@$local"
             npm publish --access public --provenance
           else
             echo "Skipping $name@$local (already published)"

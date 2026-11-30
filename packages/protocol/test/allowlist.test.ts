@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isBackendAllowed, isOriginAllowed, parseList } from "../src/allowlist";
+import { isBackendAllowed, parseList } from "../src/allowlist";
 
 describe("parseList", () => {
   it("splits, trims, and drops empties", () => {
@@ -26,16 +26,12 @@ describe("isBackendAllowed", () => {
     expect(isBackendAllowed("wss://c.b/s", ["a.b"])).toBe(false);
   });
 
+  it("allows nothing when the list is empty", () => {
+    expect(isBackendAllowed("wss://happy.convex.cloud/s", [])).toBe(false);
+  });
+
   it("rejects non-ws schemes and unparseable backends", () => {
     expect(isBackendAllowed("https://happy.convex.cloud", ["*.convex.cloud"])).toBe(false);
     expect(isBackendAllowed("not a url", ["*.convex.cloud"])).toBe(false);
-  });
-});
-
-describe("isOriginAllowed", () => {
-  it("honors wildcard and exact origins", () => {
-    expect(isOriginAllowed("https://a.com", ["*"])).toBe(true);
-    expect(isOriginAllowed("https://a.com", ["https://a.com"])).toBe(true);
-    expect(isOriginAllowed("https://b.com", ["https://a.com"])).toBe(false);
   });
 });

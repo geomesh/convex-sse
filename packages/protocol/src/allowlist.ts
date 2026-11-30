@@ -24,10 +24,6 @@ export function isBackendAllowed(backend: string, allowedHosts: string[]): boole
   return allowedHosts.some((pattern) => matchHost(url.hostname, pattern));
 }
 
-export function isOriginAllowed(origin: string, allowedOrigins: string[]): boolean {
-  return allowedOrigins.some((pattern) => pattern === "*" || pattern === origin);
-}
-
 export function parseList(value: string | undefined): string[] {
   if (!value) return [];
   return value

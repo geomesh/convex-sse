@@ -125,24 +125,16 @@ bun x wrangler deploy
 ```
 
 One deployment fronts every project. Each app passes its own deployment as the
-`backend` query param, which the proxy checks against an allowlist so it can't be
-used as an open relay. Two env vars control access, both with permissive defaults
-so a fresh deploy works:
+`backend` query param, and the proxy dials it only when its host matches
+`ALLOWED_BACKENDS`, a comma-separated list of host patterns in the `vars` of
+`wrangler.jsonc`. A pattern is an exact host or a `*.` wildcard for its subdomains.
+Without the variable the proxy dials nothing.
 
-- `ALLOWED_BACKENDS` is a comma-separated list of host patterns the proxy will
-  dial, for example `your-deployment.convex.cloud`. It supports `*.convex.cloud`
-  wildcards and defaults to `*.convex.cloud`. This is the load-bearing open-relay
-  control, so pin it to your own deployment before exposing the proxy publicly.
-- `ALLOWED_ORIGINS` is a comma-separated list of exact browser origins (no
-  wildcards, unlike `ALLOWED_BACKENDS`), or `*`. It defaults to `*`.
+The committed value is `*.convex.geomesh.de`, our Convex custom domains, so an app
+uses the proxy once its deployment has such a domain. Any origin may call the
+proxy: sessions carry no cookies, and the allowlist decides what it reaches.
 
-The committed `wrangler.jsonc` sets no `vars`, so a fresh deploy runs on those
-permissive defaults. Pin `ALLOWED_BACKENDS` before exposing the proxy publicly,
-either as a secret or by adding a `vars` block:
-
-```sh
-bun x wrangler secret put ALLOWED_BACKENDS
-```
+A pull request runs the checks; a merge to `main` deploys the proxy.
 
 Change `name` and the custom-domain `routes` in `wrangler.jsonc` to your own.
 Develop locally with `bun run dev`, the same workerd runtime as production.
@@ -175,7 +167,7 @@ bun run test        # unit suites (node) + worker suite (workerd)
 ```
 
 Unit tests live in each package's `test/`. The worker suite runs the real Worker
-and Durable Object in workerd (`@cloudflare/vitest-pool-workers`) with the
+and Durable Object in workerd (`@cloudflare/vitest-plugin`) with the
 upstream Convex socket mocked. `e2e/` drives a real client against a real
 deployment; see `e2e/README.md`.
 
@@ -190,10 +182,6 @@ deployment; see `e2e/README.md`.
   firewall that blocks the `convex.cloud` domain outright leaves the app
   half-working: queries and mutations tunnel, but token refresh fails and the
   editor is silently logged out. Proxying `/api/*` is out of scope.
-- Open-relay control. `ALLOWED_BACKENDS` is the real limit on which deployments
-  the worker will dial, so pin it to your deployment host. `ALLOWED_ORIGINS` adds
-  a browser-facing Origin gate. Both default to permissive so a starter setup
-  works, so harden them before going public.
 - SSE buffering. The Worker sets `text/event-stream` with `x-accel-buffering: no`
   and no compression to defeat proxy buffering. A firewall that still buffers
   can't be helped by SSE.

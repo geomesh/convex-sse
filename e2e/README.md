@@ -11,15 +11,15 @@ bun run build
 cd e2e && bun install
 
 # control: native WebSocket straight to Convex
-CONVEX_URL=https://<deployment>.convex.cloud node run.mjs native
+CONVEX_URL=https://<app>.convex.geomesh.de node run.mjs native
 
 # through the proxy. Start wrangler dev in ../proxy first:
 #   (cd ../proxy && bun x wrangler dev --port 8787)
-CONVEX_URL=https://<deployment>.convex.cloud node run.mjs proxy
+CONVEX_URL=https://<app>.convex.geomesh.de node run.mjs proxy
 ```
 
 Both should report the same row count. Override the query with
-`QUERY=module:function` (default `categories:list`, a public no-arg query) and
+`QUERY=module:function` (default `taxonomy:list`, a public no-arg query) and
 the proxy URL with `PROXY_URL`. Node has no global `EventSource`, so the script
 injects the `eventsource` polyfill into `createProxiedWebSocketClass`.
 

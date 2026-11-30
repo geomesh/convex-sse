@@ -1,12 +1,21 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.4.15/schema.json",
+  "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-  "formatter": { "indentStyle": "space", "indentWidth": 2, "lineWidth": 100, "lineEnding": "lf" },
-  "assist": { "enabled": true, "actions": { "recommended": true } },
+  "files": { "includes": ["**", "!**/*.md"] },
+  "formatter": { "indentStyle": "space", "lineWidth": 100 },
   "linter": {
     "rules": {
-      "recommended": true,
-      "suspicious": { "noDeprecatedImports": "on" }
+      "correctness": { "noUndeclaredDependencies": "error" },
+      "suspicious": {
+        "noDeprecatedImports": "error",
+        "noImportCycles": "error",
+        "useArraySortCompare": "error"
+      },
+      "nursery": {
+        "noFloatingPromises": "error",
+        "noMisusedPromises": "error",
+        "useExhaustiveSwitchCases": "error"
+      }
     }
   }
 }
