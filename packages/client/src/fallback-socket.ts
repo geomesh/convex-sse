@@ -17,8 +17,9 @@ const DEFAULT_FIRST_FRAME_TIMEOUT_MS = 20_000;
 const DEFAULT_RETRY_NATIVE_AFTER_MS = 5 * 60_000;
 const NO_FRAME_CLOSE_CODE = 4000;
 const SOON_AFTER_ADOPTION_MS = 15_000;
-// Convex gives up a connection on which nothing has arrived for this long, pings included.
-const CONVEX_INACTIVITY_MS = 60_000;
+// Convex gives up a connection on which nothing has arrived for 60 s, pings included.
+// A healthy one hears a ping every 15 s, so a little short of 60 s cannot be mistaken for one.
+const CONVEX_INACTIVITY_MS = 55_000;
 
 const CONNECTING = 0;
 const CLOSING = 2;
@@ -71,6 +72,7 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     private stateWithoutActive: number = CONNECTING;
     private proxyTried = false;
     private proxyOutranNative = false;
+    private readonly startedAt = Date.now();
     private adoptedAt = 0;
     private lastHeardAt = 0;
     private firstSentAt: number | null = null;
@@ -79,6 +81,7 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     private openTimer: ReturnType<typeof setTimeout> | null = null;
     private connectTimer: ReturnType<typeof setTimeout> | null = null;
     private firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
+    private goodServiceTimer: ReturnType<typeof setTimeout> | null = null;
 
     constructor(url: string | URL) {
       this.url = url.toString();
@@ -109,8 +112,7 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       this.closeRequested = true;
       this.clearTimers();
       if (this.active) {
-        if (this.fellSilentUnanswered()) this.recordNoAnswer();
-        else this.recordGoodService();
+        this.recordCallerClose();
         this.active.close(code, reason);
         return;
       }
@@ -194,7 +196,6 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       winner.onclose = (event) => {
         if (this.active !== winner) return;
         if (!this.closeRequested) {
-          this.recordGoodService();
           this.activePathEnded(event);
         }
         this.active = null;
@@ -206,8 +207,13 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     private firstAnswer(): void {
       this.answered = true;
       this.clearFirstFrameTimer();
-      if (this.activeIsProxy) memory.proxyAnswered(this.proxyOutranNative);
-      else memory.nativeAnswered();
+      if (!this.activeIsProxy) {
+        memory.nativeAnswered(this.adoptedAt - this.startedAt < openTimeoutMs);
+        return;
+      }
+      memory.proxyAnswered(this.proxyOutranNative);
+      const untilProven = SOON_AFTER_ADOPTION_MS - (Date.now() - this.adoptedAt);
+      this.goodServiceTimer = setTimeout(() => memory.proxyServedWell(), Math.max(0, untilProven));
     }
 
     private activePathEnded(closeEvent: unknown): void {
@@ -230,13 +236,14 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       return this.proxyOutranNative && this.endedSoon();
     }
 
-    private recordGoodService(): void {
-      if (this.activeIsProxy && !this.endedSoon()) memory.proxyServedWell();
-    }
-
-    private fellSilentUnanswered(): boolean {
-      if (this.answered || this.firstSentAt === null) return false;
-      return Date.now() - this.lastHeardAt >= CONVEX_INACTIVITY_MS;
+    private recordCallerClose(): void {
+      const fellSilent = Date.now() - this.lastHeardAt >= CONVEX_INACTIVITY_MS;
+      if (!this.answered) {
+        if (fellSilent && this.firstSentAt !== null) this.recordNoAnswer();
+      } else if (this.activeIsProxy) {
+        if (fellSilent) memory.proxyDropped(false);
+        else memory.proxyServedWell();
+      }
     }
 
     private recordNoAnswer(): void {
@@ -304,6 +311,8 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       this.clearFirstFrameTimer();
       if (this.connectTimer !== null) clearTimeout(this.connectTimer);
       this.connectTimer = null;
+      if (this.goodServiceTimer !== null) clearTimeout(this.goodServiceTimer);
+      this.goodServiceTimer = null;
     }
 
     private clearOpenTimer(): void {

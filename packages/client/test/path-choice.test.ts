@@ -414,6 +414,65 @@ describe("which path the next connection starts on", () => {
     expect(Proxied.created).toHaveLength(1);
   });
 
+  it("is the direct one again when the preferred proxy answered and then fell silent", () => {
+    const { Proxied, connect, startsOn } = setup();
+    const { socket } = connect();
+    vi.advanceTimersByTime(3_000);
+    Proxied.created[0]?.open();
+    socket.send("connect");
+    Proxied.created[0]?.message("first");
+    vi.advanceTimersByTime(60_000);
+    socket.close();
+
+    expect(startsOn()).toBe("native");
+  });
+
+  it.each([
+    [1_000, 3_000],
+    [5_000, 12_000],
+  ])(
+    "stops holding the proxy back only for a direct path that opened promptly (%i ms)",
+    (openedAfter, raceAt) => {
+      const { Native, Proxied, connect } = setup();
+      const first = connect();
+      vi.advanceTimersByTime(3_000);
+      Proxied.created[0]?.open();
+      first.socket.send("connect");
+      Proxied.created[0]?.drop();
+      const second = connect();
+      vi.advanceTimersByTime(openedAfter);
+      Native.created[1]?.open();
+      second.socket.send("connect");
+      Native.created[1]?.message("first");
+      connect();
+      vi.advanceTimersByTime(raceAt - 1);
+      expect(Proxied.created).toHaveLength(1);
+      vi.advanceTimersByTime(1);
+
+      expect(Proxied.created).toHaveLength(2);
+    },
+  );
+
+  it("stops holding the proxy back once it has carried a connection for a while", () => {
+    const { Proxied, connect } = setup();
+    const first = connect();
+    vi.advanceTimersByTime(3_000);
+    Proxied.created[0]?.open();
+    first.socket.send("connect");
+    Proxied.created[0]?.drop();
+    const second = connect();
+    vi.advanceTimersByTime(12_000);
+    Proxied.created[1]?.open();
+    second.socket.send("connect");
+    Proxied.created[1]?.message("first");
+    vi.advanceTimersByTime(15_000);
+    Proxied.created[1]?.drop();
+    connect();
+    vi.advanceTimersByTime(3_000);
+
+    expect(Proxied.created).toHaveLength(3);
+  });
+
   it("does not take the proxy to have outrun a direct path that was refused meanwhile", () => {
     const { Native, Proxied, connect, startsOn } = setup();
     const { socket } = connect();

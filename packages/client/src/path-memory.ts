@@ -7,7 +7,7 @@ export interface PathMemory {
   proxyPreferred(): boolean;
   raceDelayFactor(): number;
   answerWaitFactor(): number;
-  nativeAnswered(): void;
+  nativeAnswered(openedPromptly: boolean): void;
   nativeReachedBackend(): void;
   nativeEndedSilent(): void;
   nativeWentQuiet(): void;
@@ -43,9 +43,11 @@ export function createPathMemory(retryNativeAfterMs: number): PathMemory {
     raceDelayFactor: () =>
       RACE_DELAY_FACTORS[Math.min(failedTakeovers, RACE_DELAY_FACTORS.length - 1)] ?? 1,
     answerWaitFactor: () => Math.min(2 ** unansweredCuts, LONGEST_ANSWER_WAIT_FACTOR),
-    nativeAnswered: () => {
+    nativeAnswered: (openedPromptly) => {
       silentNativeEnds = 0;
       unansweredCuts = 0;
+      // A native path this quick never meets the proxy in a race, so nothing needs holding back.
+      if (openedPromptly) failedTakeovers = 0;
     },
     nativeReachedBackend: () => {
       silentNativeEnds = 0;

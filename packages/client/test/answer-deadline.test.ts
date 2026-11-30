@@ -63,6 +63,26 @@ describe("waiting for the first answer", () => {
     expect(third.events).toEqual(["open", "message:late"]);
   });
 
+  it("waits the usual time again when the caller closes a proxy connection that had answered", () => {
+    const { Native, Proxied, connect } = setup();
+    const first = connect();
+    Native.created[0]?.open();
+    first.socket.send("connect");
+    vi.advanceTimersByTime(20_000);
+    const second = connect();
+    Proxied.created[0]?.open();
+    second.socket.send("connect");
+    Proxied.created[0]?.message("first");
+    second.socket.close();
+    vi.advanceTimersByTime(300_000);
+    const third = connect();
+    Native.created[1]?.open();
+    third.socket.send("connect");
+    vi.advanceTimersByTime(20_000);
+
+    expect(third.events).toEqual(["open", "close:4000"]);
+  });
+
   it("waits the usual time again once the proxy has served a connection well", () => {
     const { Native, Proxied, connect } = setup();
     const first = connect();
@@ -74,7 +94,6 @@ describe("waiting for the first answer", () => {
     second.socket.send("connect");
     Proxied.created[0]?.message("first");
     vi.advanceTimersByTime(300_000);
-    second.socket.close();
     const third = connect();
     Native.created[1]?.open();
     third.socket.send("connect");
@@ -111,6 +130,29 @@ describe("waiting for the first answer", () => {
     fourth.socket.send("connect");
     vi.advanceTimersByTime(20_000);
     expect(fourth.events).toEqual(["open", "close:4000"]);
+  });
+
+  it("does not take a connection that still hears pings for one the caller gave up on", () => {
+    const { Native, Proxied, connect, startsOn } = setup();
+    const first = connect();
+    Native.created[0]?.open();
+    first.socket.send("connect");
+    vi.advanceTimersByTime(20_000);
+    const second = connect();
+    Proxied.created[0]?.open();
+    second.socket.send("connect");
+    vi.advanceTimersByTime(40_000);
+    const third = connect();
+    Native.created[1]?.open();
+    third.socket.send("connect");
+    for (let pings = 0; pings < 4; pings += 1) {
+      vi.advanceTimersByTime(15_000);
+      Native.created[1]?.message('{"type":"Ping"}');
+    }
+    vi.advanceTimersByTime(10_000);
+    third.socket.close();
+
+    expect(startsOn()).toBe("native");
   });
 
   it("does not take a connection that the caller closed early for a quiet one", () => {

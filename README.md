@@ -93,8 +93,8 @@ How a connection is chosen:
   Convex reconnects on the other path. Each such cut doubles the wait for the
   next connection, on either path, up to four times the setting, so a backend
   that is merely slow still gets through. The wait goes back to the setting
-  once the native path answers or the proxy has carried a connection for 15 s. A
-  forced path has no such deadline.
+  once the native path answers, or the proxy has carried a connection for 15 s
+  or until Convex closed it. A forced path has no such deadline.
 
 Which path the next connection starts on depends on where the backend actually
 answered:
@@ -115,14 +115,16 @@ answered:
 - A proxy connection that had answered and then drops for another reason loses
   the preference without a rest, so the next attempt tries the native path first
   again. So does one that the backend closes with a close frame before
-  answering or within 15 s. Convex closing it, or the backend closing it later
-  than that, changes nothing.
+  answering or within 15 s, and one that Convex gives up after a minute without
+  a frame. Convex closing it otherwise, or the backend closing it later than
+  that, changes nothing.
 - A proxy that outran a native connection and then never answered, or broke
   within 15 s, would win the next race and fail the same way. It is therefore
   started beside a slow native connection only after four times
   `openTimeoutMs`, and after a second such failure not at all for one attempt,
   which gives the native path that attempt to itself. This lasts until the
-  proxy has carried a connection for 15 s or the native path fails an attempt.
+  proxy has carried a connection for 15 s, the native path fails an attempt, or
+  the native path opens within `openTimeoutMs` and answers.
   A proxy whose connections keep breaking only after those 15 s is not held
   back, so it can keep outrunning a slow native path.
 
