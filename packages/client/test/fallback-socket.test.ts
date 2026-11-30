@@ -181,6 +181,63 @@ describe("one connection", () => {
     expect(Proxied.created).toHaveLength(0);
   });
 
+  it("reports one close when the caller closes from its error handler", async () => {
+    const { Native, Proxied, connect } = setup();
+    const { socket, events } = connect();
+    socket.onerror = () => socket.close();
+    Native.created[0]?.drop();
+    Proxied.created[0]?.drop();
+    await Promise.resolve();
+
+    expect(events).toEqual(["close:1006"]);
+  });
+
+  it("stops waiting for an answer once the caller closed", () => {
+    const { Native, connect } = setup();
+    const { socket, events } = connect();
+    Native.created[0]?.open();
+    socket.close();
+    socket.send("late");
+    vi.advanceTimersByTime(60_000);
+
+    expect(events).toEqual(["open", "close:1000"]);
+  });
+
+  it("is over once the other side closed", () => {
+    const { Native, connect } = setup();
+    const { socket, events } = connect();
+    Native.created[0]?.open();
+    Native.created[0]?.drop();
+    expect(() => socket.send("late")).toThrow();
+    vi.advanceTimersByTime(60_000);
+
+    expect(events).toEqual(["open", "error", "close:1006"]);
+    expect(socket.readyState).toBe(3);
+  });
+
+  it("bounds a proxy-only connection too, and leaves a quiet one to the caller", () => {
+    const { Proxied } = setup();
+    const Socket = createFallbackWebSocketClass({
+      proxied: Proxied as unknown as typeof WebSocket,
+    });
+    const listen = (socket: WebSocket) => {
+      const events: string[] = [];
+      socket.onopen = () => events.push("open");
+      socket.onclose = (event) => events.push(`close:${event.code}`);
+      return events;
+    };
+    const neverOpens = listen(new Socket("wss://backend/sync"));
+    vi.advanceTimersByTime(30_000);
+    expect(neverOpens).toEqual(["close:1006"]);
+
+    const quiet = new Socket("wss://backend/sync");
+    const quietEvents = listen(quiet);
+    Proxied.created[1]?.open();
+    quiet.send("connect");
+    vi.advanceTimersByTime(120_000);
+    expect(quietEvents).toEqual(["open"]);
+  });
+
   it("calls the handlers assigned at the time of the event", () => {
     const { Native, connect } = setup();
     const { socket, events } = connect();
@@ -246,7 +303,7 @@ describe("which path the next connection starts on", () => {
     const { socket, events } = connect();
     Native.created[0]?.open();
     socket.send("connect");
-    vi.advanceTimersByTime(20_000);
+    vi.advanceTimersByTime(20_001);
 
     expect(events).toEqual(["open", "close:4000"]);
     expect(socket.readyState).toBe(3);
@@ -264,6 +321,28 @@ describe("which path the next connection starts on", () => {
     }
 
     expect(startsOn()).toBe("proxy");
+  });
+
+  it("stays direct when the backend itself closes connections before answering", () => {
+    const { Native, connect, startsOn } = setup();
+    for (const attempt of [0, 1]) {
+      const { socket } = connect();
+      Native.created[attempt]?.open();
+      socket.send("connect");
+      Native.created[attempt]?.close(1011);
+    }
+    vi.advanceTimersByTime(1);
+
+    expect(startsOn()).toBe("native");
+  });
+
+  it("expects no answer before something was sent", () => {
+    const { Native, connect } = setup();
+    const { events } = connect();
+    Native.created[0]?.open();
+    vi.advanceTimersByTime(120_000);
+
+    expect(events).toEqual(["open"]);
   });
 
   it("only waits for the first frame, however long later answers take", () => {
@@ -313,6 +392,122 @@ describe("which path the next connection starts on", () => {
       expect(startsOn()).toBe("native");
     },
   );
+
+  it("leaves a slow direct connection alone after the proxy just failed", () => {
+    const { Native, Proxied, connect } = setup();
+    const first = connect();
+    vi.advanceTimersByTime(3_000);
+    Proxied.created[0]?.open();
+    first.socket.send("connect");
+    Proxied.created[0]?.drop();
+    expect(first.events).toEqual(["open", "error", "close:1006"]);
+
+    const second = connect();
+    vi.advanceTimersByTime(4_500);
+    expect(Proxied.created).toHaveLength(1);
+    Native.created[1]?.open();
+
+    expect(second.events).toEqual(["open"]);
+  });
+
+  it("does not take the backend's keep-alive for an answer", () => {
+    const { Native, connect, startsOn } = setup();
+    const { socket, events } = connect();
+    Native.created[0]?.open();
+    socket.send("connect");
+    vi.advanceTimersByTime(15_000);
+    Native.created[0]?.message('{"type":"Ping"}');
+    vi.advanceTimersByTime(5_000);
+
+    expect(events).toEqual(["open", 'message:{"type":"Ping"}', "close:4000"]);
+    expect(startsOn()).toBe("proxy");
+  });
+
+  it("is the direct one again when the preferred proxy opens and stays quiet", () => {
+    const { Native, Proxied, connect, startsOn } = setup();
+    connect();
+    Native.created[0]?.drop();
+    connect();
+    Native.created[1]?.drop();
+    const viaProxy = connect();
+    Proxied.created.at(-1)?.open();
+    viaProxy.socket.send("connect");
+    vi.advanceTimersByTime(20_000);
+
+    expect(viaProxy.events).toEqual(["open", "close:4000"]);
+    expect(startsOn()).toBe("native");
+  });
+
+  it("is the direct one again when the preferred proxy never opens", () => {
+    const { Native, connect, startsOn } = setup();
+    connect();
+    Native.created[0]?.drop();
+    connect();
+    Native.created[1]?.drop();
+    const viaProxy = connect();
+    vi.advanceTimersByTime(30_000);
+
+    expect(viaProxy.events).toEqual(["error", "close:1006"]);
+    expect(startsOn()).toBe("native");
+  });
+
+  it("can prefer the proxy again once its rest is over", () => {
+    const { Native, Proxied, connect, startsOn } = setup();
+    connect();
+    Native.created[0]?.drop();
+    Proxied.created[0]?.drop();
+    connect();
+    Native.created[1]?.drop();
+    Proxied.created[1]?.drop();
+    expect(startsOn()).toBe("native");
+    vi.advanceTimersByTime(60_000);
+    connect();
+    Native.created.at(-1)?.drop();
+    expect(startsOn()).toBe("native");
+    connect();
+    Native.created.at(-1)?.drop();
+
+    expect(startsOn()).toBe("proxy");
+  });
+
+  it("is the direct one again once a proxy connection that had answered breaks", () => {
+    const { Proxied, connect, startsOn } = setup();
+    const { socket } = connect();
+    vi.advanceTimersByTime(3_000);
+    Proxied.created[0]?.open();
+    socket.send("connect");
+    Proxied.created[0]?.message("first");
+    expect(startsOn()).toBe("proxy");
+    Proxied.created[0]?.drop();
+
+    expect(startsOn()).toBe("native");
+  });
+
+  it("counts a path once, however often it reports that it opened", () => {
+    const { Proxied, connect, startsOn } = setup();
+    const { socket, events } = connect();
+    vi.advanceTimersByTime(3_000);
+    Proxied.created[0]?.open();
+    Proxied.created[0]?.open();
+    socket.send("connect");
+    Proxied.created[0]?.message("first");
+
+    expect(events).toEqual(["open", "message:first"]);
+    expect(startsOn()).toBe("proxy");
+  });
+
+  it("does not cut a quiet direct connection short for a proxy that failed meanwhile", () => {
+    const { Native, Proxied, connect } = setup();
+    const quiet = connect();
+    Native.created[0]?.open();
+    quiet.socket.send("connect");
+    connect();
+    Native.created[1]?.drop();
+    Proxied.created[0]?.drop();
+    vi.advanceTimersByTime(25_000);
+
+    expect(quiet.events).toEqual(["open"]);
+  });
 
   it("does not cut a quiet direct connection short for a proxy that just failed", () => {
     const { Native, Proxied, connect } = setup();
@@ -364,6 +559,39 @@ describe("driven by Convex clients", () => {
     expect(Proxied.created[1]?.sent.length).toBeGreaterThan(0);
     expect(Native.created[0]?.closeCodes).toHaveLength(0);
     const closed = Promise.all([first.close(), second.close()]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    await closed;
+  });
+
+  it("gets through on a slow direct path when the faster proxy cannot send", async () => {
+    class SlowNative extends FakeSocket {
+      static override created: FakeSocket[] = [];
+      constructor(url: string) {
+        super(url);
+        setTimeout(() => this.readyState === 0 && this.open(), 4_500);
+      }
+    }
+    class DeafProxy extends FakeSocket {
+      static override created: FakeSocket[] = [];
+      constructor(url: string) {
+        super(url);
+        setTimeout(() => this.readyState === 0 && this.open(), 100);
+      }
+      override send(): void {
+        setTimeout(() => this.readyState === 1 && this.drop(), 10);
+      }
+    }
+    const client = convexClient(
+      createFallbackWebSocketClass({
+        native: SlowNative as unknown as typeof WebSocket,
+        proxied: DeafProxy as unknown as typeof WebSocket,
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(DeafProxy.created).toHaveLength(1);
+    expect(SlowNative.created.at(-1)?.sent.length).toBeGreaterThan(0);
+    const closed = client.close();
     await vi.advanceTimersByTimeAsync(1_000);
     await closed;
   });

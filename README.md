@@ -88,20 +88,28 @@ How a connection is chosen:
   ends as failed and Convex retries.
 - If a connection opens but the backend says nothing within `firstFrameTimeoutMs`
   (default 20 s) of the first frame sent, it is closed with code 4000 so that
-  Convex reconnects. The default sits above the 15 s at which the backend pings
-  an idle connection.
+  Convex reconnects. This only happens while there is another path to try: not
+  with a forced path, and not on the native path while the proxy is at rest.
 
 Which path the next connection starts on depends on where the backend actually
 answered:
 
+- An answer is any frame from the backend other than its keep-alive ping, which
+  it sends every 15 s whether or not it hears this side.
+- A close frame from the backend also shows that the native path reaches it.
 - New attempts start on the proxy for `retryNativeAfterMs` (default 5 minutes)
   once the backend has answered through a proxy that outran the native path, a
   native connection opened and answered nothing, or two native attempts in a row
   ended before the backend said anything. A connection already running on the
   proxy stays there until it drops.
-- A proxy attempt that ends before the backend answered drops that preference.
-  For the next minute the proxy is still tried when the native path is refused or slow,
-  but it is not preferred, and a quiet native connection is not cut short for it.
+- A proxy attempt that ends before the backend answered drops that preference
+  and puts the proxy at rest for a minute. At rest it is still tried when the
+  native path is refused, but it is not preferred, it is not started beside a
+  slow native connection, and a quiet native connection is not cut short for it.
+  An answer through the proxy ends the rest early.
+- A proxy connection that had answered and then breaks, other than by Convex
+  closing it, also drops the preference, so the next attempt tries the native
+  path again.
 
 Force a path while testing with `?transport=proxy` or `?transport=native`.
 
@@ -121,8 +129,8 @@ Force a path while testing with `?transport=proxy` or `?transport=native`.
     path opening (default 30000).
   - `firstFrameTimeoutMs?: number` is how long an opened connection may take to
     answer the first frame (default 20000).
-  - `retryNativeAfterMs?: number` is how long new attempts skip the native path
-    after a fallback (default 300000).
+  - `retryNativeAfterMs?: number` is how long new attempts start on the proxy
+    once it is preferred (default 300000).
   - `nativeWebSocket?: typeof WebSocket` replaces the global `WebSocket`.
   - `proxiedDeps?: ProxiedWebSocketDeps` overrides `EventSource`, `fetch`, and timeouts.
 - `createFallbackWebSocketClass({ native, proxied, ... }): typeof WebSocket` is the

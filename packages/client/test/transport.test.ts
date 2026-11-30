@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import type { ServerEvent } from "@geomesh/convex-sse-protocol";
+import { describe, expect, it, vi } from "vitest";
 import { createConvexWebSocket, readTransportOverride } from "../src/transport";
 
 function setup() {
@@ -40,7 +41,9 @@ describe("createConvexWebSocket", () => {
 
   it("rejects a proxy address that is not a URL", () => {
     const { options } = setup();
-    expect(() => createConvexWebSocket({ ...options, proxyUrl: "ws-proxy.example" })).toThrow();
+    expect(() => createConvexWebSocket({ ...options, proxyUrl: "ws-proxy.example" })).toThrow(
+      "http or https",
+    );
     expect(() => createConvexWebSocket({ ...options, proxyUrl: "mailto:proxy@example" })).toThrow();
   });
 
@@ -63,6 +66,48 @@ describe("createConvexWebSocket", () => {
     await Promise.resolve();
 
     expect(events).toEqual(["close"]);
+  });
+
+  it("leaves a proxy that hears the backend but cannot send to it", async () => {
+    vi.useFakeTimers();
+    const streams: { onmessage: ((event: { data: string }) => void) | null }[] = [];
+    const EventSourceCtor = class {
+      onmessage: ((event: { data: string }) => void) | null = null;
+      constructor() {
+        streams.push(this);
+      }
+      close(): void {}
+    } as unknown as typeof EventSource;
+    const deliver = (event: ServerEvent) =>
+      streams[0]?.onmessage?.({ data: JSON.stringify(event) });
+    const { opened, options } = setup();
+    const Socket = createConvexWebSocket({
+      ...options,
+      search: "",
+      proxiedDeps: {
+        EventSourceCtor,
+        fetch: (async () => ({ ok: false, status: 503 })) as unknown as typeof fetch,
+      },
+    });
+    if (!Socket) throw new Error("expected a constructor");
+    const socket = new Socket("wss://backend/sync");
+    const events: string[] = [];
+    socket.onopen = () => events.push("open");
+    socket.onclose = (event) => events.push(`close:${event.code}`);
+    vi.advanceTimersByTime(3_000);
+    deliver({ type: "open", secret: "secret" });
+    deliver({ type: "up_open" });
+    deliver({ type: "msg", data: '{"type":"Ping"}' });
+    socket.send('{"type":"Connect"}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual(["open", "close:1006"]);
+
+    new Socket("wss://backend/sync");
+    vi.advanceTimersByTime(3_000);
+    vi.useRealTimers();
+
+    expect(opened).toEqual(["native", "native"]);
+    expect(streams).toHaveLength(1);
   });
 
   it("stays direct in a browser without EventSource", () => {

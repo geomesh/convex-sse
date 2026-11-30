@@ -9,6 +9,7 @@ export interface PathMemory {
   nativeWentQuiet(): void;
   proxyAnswered(outranNative: boolean): void;
   proxyEndedSilent(): void;
+  proxyBroke(): void;
 }
 
 export function createPathMemory(retryNativeAfterMs: number): PathMemory {
@@ -41,6 +42,11 @@ export function createPathMemory(retryNativeAfterMs: number): PathMemory {
     proxyEndedSilent: () => {
       proxyPreferredUntil = 0;
       proxyRestsUntil = Date.now() + PROXY_REST_MS;
+      // With both paths down the network is, and that says nothing against the native one.
+      silentNativeEnds = 0;
+    },
+    proxyBroke: () => {
+      proxyPreferredUntil = 0;
     },
   };
 }

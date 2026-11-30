@@ -23,8 +23,7 @@ export function createConvexWebSocket(
   options: ConvexWebSocketOptions,
 ): typeof WebSocket | undefined {
   if (!options.proxyUrl) return undefined;
-  const { protocol } = new URL(options.proxyUrl);
-  if (protocol !== "https:" && protocol !== "http:") {
+  if (!isHttpAddress(options.proxyUrl)) {
     throw new TypeError(`proxyUrl must be an http or https address, got ${options.proxyUrl}`);
   }
   const native = options.nativeWebSocket ?? globalThis.WebSocket;
@@ -39,6 +38,14 @@ export function createConvexWebSocket(
     firstFrameTimeoutMs: options.firstFrameTimeoutMs,
     retryNativeAfterMs: options.retryNativeAfterMs,
   });
+}
+
+function isHttpAddress(value: string): boolean {
+  try {
+    return /^https?:$/.test(new URL(value).protocol);
+  } catch {
+    return false;
+  }
 }
 
 function defaultSearch(): string {

@@ -21,6 +21,16 @@ const CONNECTING = 0;
 const CLOSING = 2;
 const CLOSED = 3;
 
+// The backend pings every connection unasked, which says nothing about whether it hears this side.
+const KEEP_ALIVE = /^\s*\{\s*"type"\s*:\s*"Ping"\s*\}\s*$/;
+const isKeepAlive = (event: unknown): boolean => {
+  const data = (event as { data?: unknown }).data;
+  return typeof data === "string" && data.length < 64 && KEEP_ALIVE.test(data);
+};
+
+// Any code but 1006 came in a close frame, so the backend was reached.
+const isCloseFrame = (event: unknown): boolean => (event as { code?: unknown }).code !== 1006;
+
 const abnormalClose = () => ({ type: "close", code: 1006, reason: "", wasClean: false });
 
 export function createFallbackWebSocketClass(options: FallbackSocketOptions): typeof WebSocket {
@@ -72,7 +82,8 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     send(data: Parameters<WebSocket["send"]>[0]): void {
       if (!this.active) throw new Error("socket is not open");
       this.active.send(data);
-      if (!this.answered && this.firstFrameTimer === null && this.hasAnotherPathToTry()) {
+      if (this.answered || this.closeRequested || this.firstFrameTimer !== null) return;
+      if (this.hasAnotherPathToTry()) {
         this.firstFrameTimer = setTimeout(() => this.nothingAnswered(), firstFrameTimeoutMs);
       }
     }
@@ -95,12 +106,15 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       try {
         socket = new Native(this.url);
       } catch {
+        memory.nativeEndedSilent();
         this.startProxy();
         return;
       }
       this.native = socket;
       this.openTimer = setTimeout(() => {
         this.openTimer = null;
+        // A proxy that just failed would only take the connection from a slow native path and fail again.
+        if (memory.proxyRests()) return;
         this.proxyOutranNative = true;
         this.startProxy();
       }, openTimeoutMs);
@@ -146,15 +160,17 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       this.dropCandidates();
       this.clearTimers();
       this.active = winner;
+      winner.onopen = null;
       winner.onmessage = (event) => {
-        if (!this.answered) this.firstAnswer();
+        if (!this.answered && !isKeepAlive(event)) this.firstAnswer();
         this.emit(this.onmessage, event);
       };
       winner.onerror = (event) => this.emit(this.onerror, event);
       winner.onclose = (event) => {
-        this.clearTimers();
-        if (!this.answered && !this.closeRequested) this.activePathEndedSilent();
-        this.emit(this.onclose, event);
+        if (this.active !== winner) return;
+        if (!this.closeRequested) this.activePathEnded(event);
+        this.active = null;
+        this.end(event);
       };
       this.emit(this.onopen, openEvent);
     }
@@ -166,8 +182,11 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       else memory.nativeAnswered();
     }
 
-    private activePathEndedSilent(): void {
-      if (this.activeIsProxy) memory.proxyEndedSilent();
+    private activePathEnded(closeEvent: unknown): void {
+      if (this.answered) {
+        if (this.activeIsProxy) memory.proxyBroke();
+      } else if (this.activeIsProxy) memory.proxyEndedSilent();
+      else if (isCloseFrame(closeEvent)) memory.nativeAnswered();
       else memory.nativeEndedSilent();
     }
 
@@ -178,12 +197,14 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     // A connection that opens and then carries nothing back is as blocked as one that never opens.
     private nothingAnswered(): void {
       const silent = this.active;
-      if (!silent) return;
+      if (!silent || !this.hasAnotherPathToTry()) return;
       if (this.activeIsProxy) memory.proxyEndedSilent();
       else memory.nativeWentQuiet();
       this.active = null;
       silent.onopen = silent.onmessage = silent.onerror = silent.onclose = null;
-      silent.close(NO_FRAME_CLOSE_CODE, "no response from the backend");
+      try {
+        silent.close(NO_FRAME_CLOSE_CODE, "no response from the backend");
+      } catch {}
       // A blocked connection may never finish its closing handshake, so Convex is told right away.
       this.end({
         type: "close",
@@ -214,6 +235,7 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
 
     private fail(): void {
       if (this.active || this.stateWithoutActive !== CONNECTING) return;
+      this.stateWithoutActive = CLOSED;
       this.emit(this.onerror, { type: "error" });
       this.end(abnormalClose());
     }
