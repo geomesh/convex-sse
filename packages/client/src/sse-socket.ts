@@ -175,8 +175,10 @@ export class SseSocket {
         body: JSON.stringify(body),
       })
       .then((res) => {
-        if (!res.ok) throw new Error(`proxy ${path} responded ${res.status}`);
+        if (res.ok) return;
+        // The proxy itself turned the frame down; a network error says nothing about the proxy.
+        this.onTransportError(`proxy ${path} responded ${res.status}`, path === "/send");
       })
-      .catch((error) => this.onTransportError(String(error), path === "/send"));
+      .catch((error) => this.onTransportError(String(error)));
   }
 }

@@ -16,7 +16,7 @@ const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 const DEFAULT_FIRST_FRAME_TIMEOUT_MS = 20_000;
 const DEFAULT_RETRY_NATIVE_AFTER_MS = 5 * 60_000;
 const NO_FRAME_CLOSE_CODE = 4000;
-const LATE_RACE_EXTRA_WAIT = 3;
+const SOON_AFTER_ADOPTION_MS = 15_000;
 
 const CONNECTING = 0;
 const CLOSING = 2;
@@ -68,8 +68,9 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     private activeIsProxy = false;
     private stateWithoutActive: number = CONNECTING;
     private proxyTried = false;
-    private nativeFailed = false;
     private proxyOutranNative = false;
+    private adoptedAt = 0;
+    private firstSentAt: number | null = null;
     private answered = false;
     private closeRequested = false;
     private openTimer: ReturnType<typeof setTimeout> | null = null;
@@ -90,10 +91,14 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     send(data: Parameters<WebSocket["send"]>[0]): void {
       if (!this.active) throw new Error("socket is not open");
       this.active.send(data);
-      if (this.answered || this.closeRequested || this.firstFrameTimer !== null) return;
-      if (this.hasUntriedPath()) {
-        this.firstFrameTimer = setTimeout(() => this.nothingAnswered(), firstFrameTimeoutMs);
-      }
+      // With a single path there is nothing to give a quiet connection up for.
+      if (!options.native || this.answered || this.closeRequested) return;
+      if (this.firstSentAt !== null) return;
+      this.firstSentAt = Date.now();
+      this.firstFrameTimer = setTimeout(
+        () => this.nothingAnswered(),
+        firstFrameTimeoutMs * memory.answerWaitFactor(),
+      );
     }
 
     close(code?: number, reason?: string): void {
@@ -101,6 +106,8 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       this.closeRequested = true;
       this.clearTimers();
       if (this.active) {
+        // Convex gives up a connection that carries nothing for a minute, pings aside.
+        if (this.answerIsOverdue()) this.recordNoAnswer();
         this.active.close(code, reason);
         return;
       }
@@ -114,24 +121,22 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       try {
         socket = new Native(this.url);
       } catch {
-        this.nativeFailed = true;
         memory.nativeEndedSilent();
         this.startProxy();
         return;
       }
       this.native = socket;
-      const raceProxy = () => {
-        this.proxyOutranNative = true;
-        this.startProxy();
-      };
-      this.openTimer = setTimeout(() => {
-        if (!memory.proxyRacesLate()) raceProxy();
-        else this.openTimer = setTimeout(raceProxy, openTimeoutMs * LATE_RACE_EXTRA_WAIT);
-      }, openTimeoutMs);
+      const raceDelayMs = openTimeoutMs * memory.raceDelayFactor();
+      if (Number.isFinite(raceDelayMs)) {
+        const latestUsefulStartMs = connectTimeoutMs / 2;
+        this.openTimer = setTimeout(
+          () => this.startProxy(),
+          Math.min(raceDelayMs, latestUsefulStartMs),
+        );
+      }
       socket.onopen = (event) => this.adopt(socket, event);
       socket.onclose = () => {
         this.native = null;
-        this.nativeFailed = true;
         memory.nativeEndedSilent();
         if (this.proxy) return;
         if (this.proxyTried) this.fail();
@@ -161,11 +166,14 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     private proxyUnreachable(): void {
       memory.proxyFailed(false);
       if (!this.native) this.fail();
+      // The proxy may only have hiccuped, and a native path that has not opened by now may never.
+      else this.openTimer = setTimeout(() => this.startProxy(), openTimeoutMs);
     }
 
     private adopt(winner: WebSocket, openEvent: unknown): void {
       this.activeIsProxy = winner === this.proxy;
-      this.proxyOutranNative &&= this.activeIsProxy;
+      this.proxyOutranNative = this.activeIsProxy && this.native !== null;
+      this.adoptedAt = Date.now();
       if (this.activeIsProxy) this.proxy = null;
       else this.native = null;
       this.dropCandidates();
@@ -196,29 +204,36 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     private activePathEnded(closeEvent: unknown): void {
       if (this.activeIsProxy) {
         const reachedBackend = this.answered || isCloseFrame(closeEvent);
-        if (sendFailed(closeEvent) || !reachedBackend) memory.proxyFailed(this.proxyOutranNative);
-        else if (!isCloseFrame(closeEvent)) memory.proxyDropped();
+        const inVain = this.tookOverInVain();
+        if (sendFailed(closeEvent) || !reachedBackend) memory.proxyFailed(inVain);
+        else if (!isCloseFrame(closeEvent)) memory.proxyDropped(inVain);
+        else if (inVain) memory.proxyTookOverInVain();
       } else if (!this.answered) {
-        if (isCloseFrame(closeEvent)) memory.nativeAnswered();
+        if (isCloseFrame(closeEvent)) memory.nativeReachedBackend();
         else memory.nativeEndedSilent();
       }
     }
 
-    private hasUntriedPath(): boolean {
-      return !this.activeIsProxy || (options.native !== undefined && !this.nativeFailed);
+    private tookOverInVain(): boolean {
+      if (!this.proxyOutranNative) return false;
+      return !this.answered || Date.now() - this.adoptedAt < SOON_AFTER_ADOPTION_MS;
+    }
+
+    private answerIsOverdue(): boolean {
+      if (this.answered || this.firstSentAt === null) return false;
+      return Date.now() - this.firstSentAt >= firstFrameTimeoutMs;
+    }
+
+    private recordNoAnswer(): void {
+      if (this.activeIsProxy) memory.proxyWentQuiet(this.tookOverInVain());
+      else memory.nativeWentQuiet();
     }
 
     // A connection that opens and then carries nothing back is as blocked as one that never opens.
     private nothingAnswered(): void {
       const silent = this.active;
       if (!silent) return;
-      const proxyRestMs = this.activeIsProxy ? 0 : memory.proxyRestMs();
-      if (proxyRestMs > 0) {
-        this.firstFrameTimer = setTimeout(() => this.nothingAnswered(), proxyRestMs);
-        return;
-      }
-      if (this.activeIsProxy) memory.proxyFailed(this.proxyOutranNative);
-      else memory.nativeWentQuiet();
+      this.recordNoAnswer();
       this.active = null;
       silent.onopen = silent.onmessage = silent.onerror = silent.onclose = null;
       try {
