@@ -91,8 +91,9 @@ How a connection is chosen:
 - If a connection opens but the backend says nothing within `firstFrameTimeoutMs`
   (default 20 s) of the first frame sent, it is closed with code 4000 so that
   Convex reconnects on the other path. Each such cut doubles the wait for the
-  next connection, on either path, up to eight times the setting and until the
-  backend answers again, so a backend that is merely slow still gets through. A
+  next connection, on either path, up to four times the setting, so a backend
+  that is merely slow still gets through. The wait goes back to the setting
+  once the native path answers or the proxy has carried a connection for 15 s. A
   forced path has no such deadline.
 
 Which path the next connection starts on depends on where the backend actually
@@ -113,13 +114,17 @@ answered:
   ends the rest early.
 - A proxy connection that had answered and then drops for another reason loses
   the preference without a rest, so the next attempt tries the native path first
-  again. Convex closing it, or the backend closing it with a close frame, changes
-  nothing.
+  again. So does one that the backend closes with a close frame before
+  answering or within 15 s. Convex closing it, or the backend closing it later
+  than that, changes nothing.
 - A proxy that outran a native connection and then never answered, or broke
-  within 15 s, would win the next race and fail the same way. For a minute it is
-  therefore started beside a slow native connection only after four times
-  `openTimeoutMs`, and after a second such failure not at all, which gives the
-  native path a whole attempt to itself.
+  within 15 s, would win the next race and fail the same way. It is therefore
+  started beside a slow native connection only after four times
+  `openTimeoutMs`, and after a second such failure not at all for one attempt,
+  which gives the native path that attempt to itself. This lasts until the
+  proxy has carried a connection for 15 s or the native path fails an attempt.
+  A proxy whose connections keep breaking only after those 15 s is not held
+  back, so it can keep outrunning a slow native path.
 
 Force a path while testing with `?transport=proxy` or `?transport=native`.
 
@@ -134,7 +139,8 @@ Force a path while testing with `?transport=proxy` or `?transport=native`.
   - `search?: string` is the query string the `?transport=` override is read from
     (defaults to `location.search`).
   - `openTimeoutMs?: number` is how long a native connection may take to open
-    before the proxy is started beside it (default 3000).
+    before the proxy is started beside it (default 3000). The proxy is started
+    by half of `connectTimeoutMs` at the latest.
   - `connectTimeoutMs?: number` is how long an attempt may go without either
     path opening (default 30000).
   - `firstFrameTimeoutMs?: number` is how long an opened connection may take to

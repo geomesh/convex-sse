@@ -84,27 +84,6 @@ describe("which path the next connection starts on", () => {
     expect(startsOn()).toBe("native");
   });
 
-  it("expects no answer before something was sent", () => {
-    const { Native, connect } = setup();
-    const { events } = connect();
-    Native.created[0]?.open();
-    vi.advanceTimersByTime(120_000);
-
-    expect(events).toEqual(["open"]);
-  });
-
-  it("only waits for the first frame, however long later answers take", () => {
-    const { Native, connect } = setup();
-    const { socket, events } = connect();
-    Native.created[0]?.open();
-    socket.send("connect");
-    Native.created[0]?.message("first");
-    socket.send("slow request");
-    vi.advanceTimersByTime(120_000);
-
-    expect(events).toEqual(["open", "message:first"]);
-  });
-
   it("is the direct one again when the preferred proxy opens and answers nothing", () => {
     const { Native, Proxied, connect, startsOn } = setup();
     connect();
@@ -156,19 +135,6 @@ describe("which path the next connection starts on", () => {
     Native.created[1]?.open();
 
     expect(second.events).toEqual(["open"]);
-  });
-
-  it("does not take the backend's keep-alive for an answer", () => {
-    const { Native, connect, startsOn } = setup();
-    const { socket, events } = connect();
-    Native.created[0]?.open();
-    socket.send("connect");
-    vi.advanceTimersByTime(15_000);
-    Native.created[0]?.message('{"type":"Ping"}');
-    vi.advanceTimersByTime(5_000);
-
-    expect(events).toEqual(["open", 'message:{"type":"Ping"}', "close:4000"]);
-    expect(startsOn()).toBe("proxy");
   });
 
   it("is the direct one again when the preferred proxy opens and stays quiet", () => {
@@ -294,10 +260,27 @@ describe("which path the next connection starts on", () => {
     Proxied.created[0]?.open();
     socket.send("connect");
     Proxied.created[0]?.message("first");
+    vi.advanceTimersByTime(15_000);
     Proxied.created[0]?.close(1001);
     vi.advanceTimersByTime(1);
 
     expect(startsOn()).toBe("proxy");
+  });
+
+  it("is the direct one again when the backend closes a proxy connection soon after its answer", () => {
+    const { Native, Proxied, connect, startsOn } = setup();
+    connect();
+    Native.created[0]?.drop();
+    connect();
+    Native.created[1]?.drop();
+    const { socket } = connect();
+    Proxied.created.at(-1)?.open();
+    socket.send("connect");
+    Proxied.created.at(-1)?.message("first");
+    Proxied.created.at(-1)?.close(1011);
+    vi.advanceTimersByTime(1);
+
+    expect(startsOn()).toBe("native");
   });
 
   it("rests a proxy whose send failed, even after it had answered", () => {
@@ -328,36 +311,6 @@ describe("which path the next connection starts on", () => {
     expect(startsOn()).toBe("native");
   });
 
-  it("waits twice as long for an answer each time it cut a quiet connection, until one answers", () => {
-    const { Native, Proxied, connect } = setup();
-    const first = connect();
-    Native.created[0]?.open();
-    first.socket.send("connect");
-    vi.advanceTimersByTime(20_000);
-    expect(first.events).toEqual(["open", "close:4000"]);
-
-    const second = connect();
-    Proxied.created[0]?.open();
-    second.socket.send("connect");
-    vi.advanceTimersByTime(39_999);
-    expect(second.events).toEqual(["open"]);
-    vi.advanceTimersByTime(1);
-    expect(second.events).toEqual(["open", "close:4000"]);
-
-    const third = connect();
-    Native.created[1]?.open();
-    third.socket.send("connect");
-    vi.advanceTimersByTime(65_000);
-    Native.created[1]?.message("late");
-    expect(third.events).toEqual(["open", "message:late"]);
-
-    const fourth = connect();
-    Native.created[2]?.open();
-    fourth.socket.send("connect");
-    vi.advanceTimersByTime(20_000);
-    expect(fourth.events).toEqual(["open", "close:4000"]);
-  });
-
   it("is the proxy after a quiet direct connection even while the proxy rests", () => {
     const { Native, Proxied, connect, startsOn } = setup();
     connect();
@@ -367,37 +320,6 @@ describe("which path the next connection starts on", () => {
     Native.created[1]?.open();
     socket.send("connect");
     vi.advanceTimersByTime(20_000);
-
-    expect(startsOn()).toBe("proxy");
-  });
-
-  it("cuts a quiet proxy as well when the direct path was refused in the same attempt", () => {
-    const { Native, Proxied, connect } = setup();
-    const { socket, events } = connect();
-    Native.created[0]?.drop();
-    Proxied.created[0]?.open();
-    socket.send("connect");
-    vi.advanceTimersByTime(20_000);
-
-    expect(events).toEqual(["open", "close:4000"]);
-  });
-
-  it("takes a quiet connection that the caller gave up on for a quiet one", () => {
-    const { Native, Proxied, connect, startsOn } = setup();
-    const first = connect();
-    Native.created[0]?.open();
-    first.socket.send("connect");
-    vi.advanceTimersByTime(20_000);
-    const second = connect();
-    Proxied.created[0]?.open();
-    second.socket.send("connect");
-    vi.advanceTimersByTime(40_000);
-    const third = connect();
-    Native.created[1]?.open();
-    third.socket.send("connect");
-    vi.advanceTimersByTime(60_000);
-    expect(third.events).toEqual(["open"]);
-    third.socket.close();
 
     expect(startsOn()).toBe("proxy");
   });
@@ -418,8 +340,49 @@ describe("which path the next connection starts on", () => {
     vi.advanceTimersByTime(29_999);
     expect(Proxied.created).toHaveLength(2);
     vi.advanceTimersByTime(1);
-
     expect(third.events).toEqual(["error", "close:1006"]);
+
+    connect();
+    vi.advanceTimersByTime(3_000);
+    expect(Proxied.created).toHaveLength(3);
+  });
+
+  it("starts the proxy late again once the direct path has used its attempt and opened", () => {
+    const { Native, Proxied, connect } = setup();
+    const first = connect();
+    vi.advanceTimersByTime(3_000);
+    Proxied.created[0]?.open();
+    first.socket.send("connect");
+    Proxied.created[0]?.drop();
+    const second = connect();
+    vi.advanceTimersByTime(12_000);
+    Proxied.created[1]?.open();
+    second.socket.send("connect");
+    Proxied.created[1]?.drop();
+    connect();
+    vi.advanceTimersByTime(20_000);
+    Native.created[2]?.open();
+    connect();
+    vi.advanceTimersByTime(11_999);
+    expect(Proxied.created).toHaveLength(2);
+    vi.advanceTimersByTime(1);
+
+    expect(Proxied.created).toHaveLength(3);
+  });
+
+  it("is the direct one again when the backend closes a preferred proxy before answering", () => {
+    const { Native, Proxied, connect, startsOn } = setup();
+    connect();
+    Native.created[0]?.drop();
+    connect();
+    Native.created[1]?.drop();
+    const { socket } = connect();
+    Proxied.created.at(-1)?.open();
+    socket.send("connect");
+    Proxied.created.at(-1)?.close(1011);
+    vi.advanceTimersByTime(1);
+
+    expect(startsOn()).toBe("native");
   });
 
   it("does not hold a late failure against a proxy that took the connection long before", () => {

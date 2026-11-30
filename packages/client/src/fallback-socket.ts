@@ -17,6 +17,8 @@ const DEFAULT_FIRST_FRAME_TIMEOUT_MS = 20_000;
 const DEFAULT_RETRY_NATIVE_AFTER_MS = 5 * 60_000;
 const NO_FRAME_CLOSE_CODE = 4000;
 const SOON_AFTER_ADOPTION_MS = 15_000;
+// Convex gives up a connection on which nothing has arrived for this long, pings included.
+const CONVEX_INACTIVITY_MS = 60_000;
 
 const CONNECTING = 0;
 const CLOSING = 2;
@@ -70,6 +72,7 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     private proxyTried = false;
     private proxyOutranNative = false;
     private adoptedAt = 0;
+    private lastHeardAt = 0;
     private firstSentAt: number | null = null;
     private answered = false;
     private closeRequested = false;
@@ -106,8 +109,8 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       this.closeRequested = true;
       this.clearTimers();
       if (this.active) {
-        // Convex gives up a connection that carries nothing for a minute, pings aside.
-        if (this.answerIsOverdue()) this.recordNoAnswer();
+        if (this.fellSilentUnanswered()) this.recordNoAnswer();
+        else this.recordGoodService();
         this.active.close(code, reason);
         return;
       }
@@ -133,6 +136,8 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
           () => this.startProxy(),
           Math.min(raceDelayMs, latestUsefulStartMs),
         );
+      } else {
+        memory.nativeRanAlone();
       }
       socket.onopen = (event) => this.adopt(socket, event);
       socket.onclose = () => {
@@ -173,7 +178,7 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     private adopt(winner: WebSocket, openEvent: unknown): void {
       this.activeIsProxy = winner === this.proxy;
       this.proxyOutranNative = this.activeIsProxy && this.native !== null;
-      this.adoptedAt = Date.now();
+      this.adoptedAt = this.lastHeardAt = Date.now();
       if (this.activeIsProxy) this.proxy = null;
       else this.native = null;
       this.dropCandidates();
@@ -181,13 +186,17 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
       this.active = winner;
       winner.onopen = null;
       winner.onmessage = (event) => {
+        this.lastHeardAt = Date.now();
         if (!this.answered && !isKeepAlive(event)) this.firstAnswer();
         this.emit(this.onmessage, event);
       };
       winner.onerror = (event) => this.emit(this.onerror, event);
       winner.onclose = (event) => {
         if (this.active !== winner) return;
-        if (!this.closeRequested) this.activePathEnded(event);
+        if (!this.closeRequested) {
+          this.recordGoodService();
+          this.activePathEnded(event);
+        }
         this.active = null;
         this.end(event);
       };
@@ -206,22 +215,28 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
         const reachedBackend = this.answered || isCloseFrame(closeEvent);
         const inVain = this.tookOverInVain();
         if (sendFailed(closeEvent) || !reachedBackend) memory.proxyFailed(inVain);
-        else if (!isCloseFrame(closeEvent)) memory.proxyDropped(inVain);
-        else if (inVain) memory.proxyTookOverInVain();
+        else if (!isCloseFrame(closeEvent) || this.endedSoon()) memory.proxyDropped(inVain);
       } else if (!this.answered) {
         if (isCloseFrame(closeEvent)) memory.nativeReachedBackend();
         else memory.nativeEndedSilent();
       }
     }
 
-    private tookOverInVain(): boolean {
-      if (!this.proxyOutranNative) return false;
+    private endedSoon(): boolean {
       return !this.answered || Date.now() - this.adoptedAt < SOON_AFTER_ADOPTION_MS;
     }
 
-    private answerIsOverdue(): boolean {
+    private tookOverInVain(): boolean {
+      return this.proxyOutranNative && this.endedSoon();
+    }
+
+    private recordGoodService(): void {
+      if (this.activeIsProxy && !this.endedSoon()) memory.proxyServedWell();
+    }
+
+    private fellSilentUnanswered(): boolean {
       if (this.answered || this.firstSentAt === null) return false;
-      return Date.now() - this.firstSentAt >= firstFrameTimeoutMs;
+      return Date.now() - this.lastHeardAt >= CONVEX_INACTIVITY_MS;
     }
 
     private recordNoAnswer(): void {

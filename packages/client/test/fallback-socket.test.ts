@@ -69,6 +69,20 @@ describe("one connection", () => {
     expect(events).toEqual(["open"]);
   });
 
+  it("starts the proxy by half the connect limit at the latest", () => {
+    const { Native, Proxied } = setup();
+    const Socket = createFallbackWebSocketClass({
+      native: Native as unknown as typeof WebSocket,
+      proxied: Proxied as unknown as typeof WebSocket,
+      openTimeoutMs: 25_000,
+      connectTimeoutMs: 30_000,
+    });
+    new Socket("wss://backend/sync");
+    vi.advanceTimersByTime(15_000);
+
+    expect(Proxied.created).toHaveLength(1);
+  });
+
   it("stops waiting for a direct connection that never opens after the proxy failed", () => {
     const { Native, Proxied, connect } = setup();
     const { events } = connect();
