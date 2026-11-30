@@ -78,18 +78,30 @@ works whether or not a proxy is configured.
 
 How a connection is chosen:
 
-- The native WebSocket is tried first. If it opens and answers, it is used as it is.
+- The native WebSocket is tried first. If it opens and the backend answers, it
+  is used as it is.
 - If it is refused, the same attempt continues through the proxy. Convex sees one
   connection that took a little longer.
 - If it has not opened after `openTimeoutMs` (default 3 s), the proxy is started
   beside it and whichever opens first carries the connection.
-- If it opens but nothing comes back within `firstFrameTimeoutMs` (default 10 s)
-  of the first frame sent, it is closed so that Convex reconnects.
-- New attempts skip the native path for `retryNativeAfterMs` (default 5 minutes)
-  once the proxy has won that race, the native path has answered nothing, or it
-  was refused twice in a row. A connection already running on the proxy stays
-  there until it drops.
-- If the proxy cannot be reached, the next attempt starts with the native path.
+- If nothing has opened after `connectTimeoutMs` (default 30 s), the attempt
+  ends as failed and Convex retries.
+- If a connection opens but the backend says nothing within `firstFrameTimeoutMs`
+  (default 20 s) of the first frame sent, it is closed with code 4000 so that
+  Convex reconnects. The default sits above the 15 s at which the backend pings
+  an idle connection.
+
+Which path the next connection starts on depends on where the backend actually
+answered:
+
+- New attempts start on the proxy for `retryNativeAfterMs` (default 5 minutes)
+  once the backend has answered through a proxy that outran the native path, a
+  native connection opened and answered nothing, or two native attempts in a row
+  ended before the backend said anything. A connection already running on the
+  proxy stays there until it drops.
+- A proxy attempt that ends before the backend answered drops that preference.
+  For the next minute the proxy is still tried when the native path is refused or slow,
+  but it is not preferred, and a quiet native connection is not cut short for it.
 
 Force a path while testing with `?transport=proxy` or `?transport=native`.
 
@@ -105,15 +117,19 @@ Force a path while testing with `?transport=proxy` or `?transport=native`.
     (defaults to `location.search`).
   - `openTimeoutMs?: number` is how long a native connection may take to open
     before the proxy is started beside it (default 3000).
-  - `firstFrameTimeoutMs?: number` is how long an opened native connection may
-    take to answer the first frame (default 10000).
+  - `connectTimeoutMs?: number` is how long an attempt may go without either
+    path opening (default 30000).
+  - `firstFrameTimeoutMs?: number` is how long an opened connection may take to
+    answer the first frame (default 20000).
   - `retryNativeAfterMs?: number` is how long new attempts skip the native path
     after a fallback (default 300000).
   - `nativeWebSocket?: typeof WebSocket` replaces the global `WebSocket`.
   - `proxiedDeps?: ProxiedWebSocketDeps` overrides `EventSource`, `fetch`, and timeouts.
 - `createFallbackWebSocketClass({ native, proxied, ... }): typeof WebSocket` is the
-  fallback on its own, for two constructors of your choosing. Its state is shared
-  by the sockets it creates, so make one class per backend.
+  fallback on its own, for two constructors of your choosing; leave `native` out
+  for a class that only uses the proxy. What it has learned about the two paths is
+  shared by the sockets it creates, so make one class per backend. Several
+  clients of that backend can share it.
 - `createProxiedWebSocketClass(proxyUrl, deps?): typeof WebSocket` returns a
   `WebSocket` constructor that always uses the proxy. Use it when you have
   already decided to proxy, or in a non-browser runtime. `deps` can inject

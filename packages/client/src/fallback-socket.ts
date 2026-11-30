@@ -1,43 +1,42 @@
+import { createPathMemory } from "./path-memory";
+
 type Handler = ((event: never) => void) | null;
 
 export interface FallbackSocketOptions {
-  native: typeof WebSocket;
+  native?: typeof WebSocket;
   proxied: typeof WebSocket;
   openTimeoutMs?: number;
+  connectTimeoutMs?: number;
   firstFrameTimeoutMs?: number;
   retryNativeAfterMs?: number;
 }
 
 const DEFAULT_OPEN_TIMEOUT_MS = 3_000;
-const DEFAULT_FIRST_FRAME_TIMEOUT_MS = 10_000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
+const DEFAULT_FIRST_FRAME_TIMEOUT_MS = 20_000;
 const DEFAULT_RETRY_NATIVE_AFTER_MS = 5 * 60_000;
-const REFUSALS_BEFORE_PROXY = 2;
 const NO_FRAME_CLOSE_CODE = 4000;
 
 const CONNECTING = 0;
+const CLOSING = 2;
 const CLOSED = 3;
+
+const abnormalClose = () => ({ type: "close", code: 1006, reason: "", wasClean: false });
 
 export function createFallbackWebSocketClass(options: FallbackSocketOptions): typeof WebSocket {
   const openTimeoutMs = options.openTimeoutMs ?? DEFAULT_OPEN_TIMEOUT_MS;
+  const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   const firstFrameTimeoutMs = options.firstFrameTimeoutMs ?? DEFAULT_FIRST_FRAME_TIMEOUT_MS;
-  const retryNativeAfterMs = options.retryNativeAfterMs ?? DEFAULT_RETRY_NATIVE_AFTER_MS;
-  let proxyUntil = 0;
-  let refusals = 0;
-  let newest: object | null = null;
-
-  const preferProxy = (): void => {
-    proxyUntil = Date.now() + retryNativeAfterMs;
-    refusals = 0;
-  };
+  const memory = createPathMemory(options.retryNativeAfterMs ?? DEFAULT_RETRY_NATIVE_AFTER_MS);
 
   class FallbackSocket {
     static readonly CONNECTING = CONNECTING;
     static readonly OPEN = 1;
-    static readonly CLOSING = 2;
+    static readonly CLOSING = CLOSING;
     static readonly CLOSED = CLOSED;
     readonly CONNECTING = CONNECTING;
     readonly OPEN = 1;
-    readonly CLOSING = 2;
+    readonly CLOSING = CLOSING;
     readonly CLOSED = CLOSED;
 
     readonly url: string;
@@ -46,160 +45,182 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     onclose: Handler = null;
     onerror: Handler = null;
 
-    private active: WebSocket | null = null;
     private native: WebSocket | null = null;
     private proxy: WebSocket | null = null;
-    private failed = false;
-    private proxyFailed = false;
-    private spoke = false;
-    private closedByCaller = false;
+    private active: WebSocket | null = null;
+    private activeIsProxy = false;
+    private stateWithoutActive: number = CONNECTING;
+    private proxyTried = false;
+    private proxyOutranNative = false;
+    private answered = false;
+    private closeRequested = false;
     private openTimer: ReturnType<typeof setTimeout> | null = null;
+    private connectTimer: ReturnType<typeof setTimeout> | null = null;
     private firstFrameTimer: ReturnType<typeof setTimeout> | null = null;
 
     constructor(url: string | URL) {
       this.url = url.toString();
-      newest = this;
-      if (Date.now() < proxyUntil) this.startProxy(false);
-      else this.startNative();
+      this.connectTimer = setTimeout(() => this.nothingOpened(), connectTimeoutMs);
+      if (options.native && !memory.proxyPreferred()) this.startNative(options.native);
+      else this.startProxy();
     }
 
     get readyState(): number {
-      if (this.active) return this.active.readyState;
-      return this.failed ? CLOSED : CONNECTING;
+      return this.active ? this.active.readyState : this.stateWithoutActive;
     }
 
     send(data: Parameters<WebSocket["send"]>[0]): void {
       if (!this.active) throw new Error("socket is not open");
       this.active.send(data);
-      const awaitsFirstFrame = this.active === this.native && !this.spoke;
-      if (awaitsFirstFrame && this.firstFrameTimer === null) this.awaitFirstFrame();
+      if (!this.answered && this.firstFrameTimer === null && this.hasAnotherPathToTry()) {
+        this.firstFrameTimer = setTimeout(() => this.nothingAnswered(), firstFrameTimeoutMs);
+      }
     }
 
     close(code?: number, reason?: string): void {
-      this.closedByCaller = true;
+      if (this.closeRequested || (!this.active && this.stateWithoutActive !== CONNECTING)) return;
+      this.closeRequested = true;
       this.clearTimers();
       if (this.active) {
         this.active.close(code, reason);
         return;
       }
-      this.abandon(this.native);
-      this.abandon(this.proxy);
-      this.fail({ type: "close", code: code ?? 1000, reason: reason ?? "", wasClean: true });
+      this.dropCandidates();
+      this.stateWithoutActive = CLOSING;
+      queueMicrotask(() => this.end(abnormalClose()));
     }
 
-    private startNative(): void {
+    private startNative(Native: typeof WebSocket): void {
       let socket: WebSocket;
       try {
-        socket = new options.native(this.url);
+        socket = new Native(this.url);
       } catch {
-        this.startProxy(false);
+        this.startProxy();
         return;
       }
       this.native = socket;
       this.openTimer = setTimeout(() => {
-        if (this.superseded) this.giveUp();
-        else this.startProxy(true);
+        this.openTimer = null;
+        this.proxyOutranNative = true;
+        this.startProxy();
       }, openTimeoutMs);
-      socket.onopen = (event) => {
-        if (!this.superseded) refusals = 0;
-        this.adopt(socket, event);
-      };
+      socket.onopen = (event) => this.adopt(socket, event);
       socket.onclose = () => {
         this.native = null;
-        if (this.superseded) {
-          if (!this.proxy) this.giveUp();
-          return;
-        }
-        if (++refusals >= REFUSALS_BEFORE_PROXY) preferProxy();
+        memory.nativeEndedSilent();
         if (this.proxy) return;
-        this.clearTimers();
-        if (this.proxyFailed) this.fail({ type: "close", code: 1006, reason: "", wasClean: false });
-        else this.startProxy(false);
+        if (this.proxyTried) this.fail();
+        else this.startProxy();
       };
     }
 
-    private startProxy(preferOnceOpen: boolean): void {
-      this.openTimer = null;
+    private startProxy(): void {
+      this.clearOpenTimer();
+      this.proxyTried = true;
       let socket: WebSocket;
       try {
         socket = new options.proxied(this.url);
-      } catch (error) {
-        // Convex only reconnects after a close event, and assigns its handlers after construction.
-        queueMicrotask(() =>
-          this.proxyUnreachable({ type: "close", code: 1006, reason: String(error) }),
-        );
+      } catch {
+        // Convex assigns its handlers after construction, so the failure has to arrive later.
+        queueMicrotask(() => this.proxyUnreachable());
         return;
       }
       this.proxy = socket;
-      socket.onopen = (event) => {
-        if (preferOnceOpen && !this.superseded) preferProxy();
-        this.adopt(socket, event);
-      };
-      socket.onclose = (event) => {
+      socket.onopen = (event) => this.adopt(socket, event);
+      socket.onclose = () => {
         this.proxy = null;
-        this.proxyUnreachable(event);
+        this.proxyUnreachable();
       };
     }
 
-    private proxyUnreachable(closeEvent: unknown): void {
-      // An unreachable proxy must not keep a recovered network away from the direct path.
-      if (!this.superseded) proxyUntil = 0;
-      this.proxyFailed = true;
-      if (this.native || this.failed) return;
-      this.fail(closeEvent);
+    private proxyUnreachable(): void {
+      memory.proxyEndedSilent();
+      if (!this.native) this.fail();
     }
 
     private adopt(winner: WebSocket, openEvent: unknown): void {
+      this.activeIsProxy = winner === this.proxy;
+      this.proxyOutranNative &&= this.activeIsProxy;
+      if (this.activeIsProxy) this.proxy = null;
+      else this.native = null;
+      this.dropCandidates();
       this.clearTimers();
-      this.abandon(winner === this.native ? this.proxy : this.native);
       this.active = winner;
       winner.onmessage = (event) => {
-        this.spoke = true;
-        this.clearFirstFrameTimer();
+        if (!this.answered) this.firstAnswer();
         this.emit(this.onmessage, event);
       };
       winner.onerror = (event) => this.emit(this.onerror, event);
       winner.onclose = (event) => {
         this.clearTimers();
+        if (!this.answered && !this.closeRequested) this.activePathEndedSilent();
         this.emit(this.onclose, event);
       };
       this.emit(this.onopen, openEvent);
     }
 
+    private firstAnswer(): void {
+      this.answered = true;
+      this.clearFirstFrameTimer();
+      if (this.activeIsProxy) memory.proxyAnswered(this.proxyOutranNative);
+      else memory.nativeAnswered();
+    }
+
+    private activePathEndedSilent(): void {
+      if (this.activeIsProxy) memory.proxyEndedSilent();
+      else memory.nativeEndedSilent();
+    }
+
+    private hasAnotherPathToTry(): boolean {
+      return this.activeIsProxy ? options.native !== undefined : !memory.proxyRests();
+    }
+
     // A connection that opens and then carries nothing back is as blocked as one that never opens.
-    private awaitFirstFrame(): void {
-      this.firstFrameTimer = setTimeout(() => {
-        if (!this.superseded) preferProxy();
-        this.active?.close(NO_FRAME_CLOSE_CODE, "no response on the direct connection");
-      }, firstFrameTimeoutMs);
+    private nothingAnswered(): void {
+      const silent = this.active;
+      if (!silent) return;
+      if (this.activeIsProxy) memory.proxyEndedSilent();
+      else memory.nativeWentQuiet();
+      this.active = null;
+      silent.onopen = silent.onmessage = silent.onerror = silent.onclose = null;
+      silent.close(NO_FRAME_CLOSE_CODE, "no response from the backend");
+      // A blocked connection may never finish its closing handshake, so Convex is told right away.
+      this.end({
+        type: "close",
+        code: NO_FRAME_CLOSE_CODE,
+        reason: "no response from the backend",
+        wasClean: false,
+      });
     }
 
-    // Convex drops a connecting socket without closing it and opens the next one right away.
-    private get superseded(): boolean {
-      return newest !== this;
+    private nothingOpened(): void {
+      this.connectTimer = null;
+      if (this.native) memory.nativeEndedSilent();
+      if (this.proxy) memory.proxyEndedSilent();
+      this.dropCandidates();
+      this.fail();
     }
 
-    private giveUp(): void {
-      this.closedByCaller = true;
-      this.abandon(this.native);
-      this.abandon(this.proxy);
-      this.fail({ type: "close", code: 1006, reason: "", wasClean: false });
+    private dropCandidates(): void {
+      for (const socket of [this.native, this.proxy]) {
+        if (!socket) continue;
+        socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+        try {
+          socket.close();
+        } catch {}
+      }
+      this.native = this.proxy = null;
     }
 
-    private abandon(socket: WebSocket | null): void {
-      if (!socket) return;
-      socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
-      try {
-        socket.close();
-      } catch {}
-      if (socket === this.native) this.native = null;
-      else this.proxy = null;
+    private fail(): void {
+      if (this.active || this.stateWithoutActive !== CONNECTING) return;
+      this.emit(this.onerror, { type: "error" });
+      this.end(abnormalClose());
     }
 
-    private fail(closeEvent: unknown): void {
-      this.failed = true;
+    private end(closeEvent: unknown): void {
       this.clearTimers();
-      if (!this.closedByCaller) this.emit(this.onerror, { type: "error" });
+      this.stateWithoutActive = CLOSED;
       this.emit(this.onclose, closeEvent);
     }
 
@@ -208,9 +229,15 @@ export function createFallbackWebSocketClass(options: FallbackSocketOptions): ty
     }
 
     private clearTimers(): void {
+      this.clearOpenTimer();
+      this.clearFirstFrameTimer();
+      if (this.connectTimer !== null) clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+
+    private clearOpenTimer(): void {
       if (this.openTimer !== null) clearTimeout(this.openTimer);
       this.openTimer = null;
-      this.clearFirstFrameTimer();
     }
 
     private clearFirstFrameTimer(): void {

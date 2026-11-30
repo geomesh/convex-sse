@@ -12,6 +12,7 @@ export interface ConvexWebSocketOptions {
   proxyUrl?: string;
   search?: string;
   openTimeoutMs?: number;
+  connectTimeoutMs?: number;
   firstFrameTimeoutMs?: number;
   retryNativeAfterMs?: number;
   nativeWebSocket?: typeof WebSocket;
@@ -22,17 +23,19 @@ export function createConvexWebSocket(
   options: ConvexWebSocketOptions,
 ): typeof WebSocket | undefined {
   if (!options.proxyUrl) return undefined;
-  new URL(options.proxyUrl);
-  const proxied = createProxiedWebSocketClass(options.proxyUrl, options.proxiedDeps);
+  const { protocol } = new URL(options.proxyUrl);
+  if (protocol !== "https:" && protocol !== "http:") {
+    throw new TypeError(`proxyUrl must be an http or https address, got ${options.proxyUrl}`);
+  }
   const native = options.nativeWebSocket ?? globalThis.WebSocket;
   if (!(options.proxiedDeps?.EventSourceCtor ?? globalThis.EventSource)) return native;
   const override = readTransportOverride(options.search ?? defaultSearch());
-  if (override === "proxy" || !native) return proxied;
-  if (override === "native") return native;
+  if (override === "native" && native) return native;
   return createFallbackWebSocketClass({
-    native,
-    proxied,
+    native: override === "proxy" ? undefined : native,
+    proxied: createProxiedWebSocketClass(options.proxyUrl, options.proxiedDeps),
     openTimeoutMs: options.openTimeoutMs,
+    connectTimeoutMs: options.connectTimeoutMs,
     firstFrameTimeoutMs: options.firstFrameTimeoutMs,
     retryNativeAfterMs: options.retryNativeAfterMs,
   });

@@ -41,6 +41,28 @@ describe("createConvexWebSocket", () => {
   it("rejects a proxy address that is not a URL", () => {
     const { options } = setup();
     expect(() => createConvexWebSocket({ ...options, proxyUrl: "ws-proxy.example" })).toThrow();
+    expect(() => createConvexWebSocket({ ...options, proxyUrl: "mailto:proxy@example" })).toThrow();
+  });
+
+  it("reports a proxy that cannot be started as a failed connection, also when forced", async () => {
+    const { options } = setup();
+    const EventSourceCtor = class {
+      constructor() {
+        throw new Error("blocked");
+      }
+    } as unknown as typeof EventSource;
+    const Socket = createConvexWebSocket({
+      ...options,
+      proxiedDeps: { EventSourceCtor },
+      search: "?transport=proxy",
+    });
+    if (!Socket) throw new Error("expected a constructor");
+    const socket = new Socket("wss://backend/sync");
+    const events: string[] = [];
+    socket.onclose = () => events.push("close");
+    await Promise.resolve();
+
+    expect(events).toEqual(["close"]);
   });
 
   it("stays direct in a browser without EventSource", () => {
