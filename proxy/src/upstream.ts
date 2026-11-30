@@ -21,7 +21,12 @@ export function connectUpstream(backend: string, handlers: UpstreamHandlers): Up
 
   const timer = setTimeout(() => controller.abort(), CONNECT_TIMEOUT_MS);
 
-  fetch(httpUrl, { headers: { Upgrade: "websocket" }, signal: controller.signal })
+  // A redirect would leave the allowed backends, so it counts as a failed upgrade.
+  fetch(httpUrl, {
+    headers: { Upgrade: "websocket" },
+    redirect: "manual",
+    signal: controller.signal,
+  })
     .then((res) => {
       clearTimeout(timer);
       const socket = res.webSocket;

@@ -134,7 +134,8 @@ The committed value is `*.convex.geomesh.de`, our Convex custom domains, so an a
 uses the proxy once its deployment has such a domain. Any origin may call the
 proxy: sessions carry no cookies, and the allowlist decides what it reaches.
 
-A pull request runs the checks; a merge to `main` deploys the proxy.
+A pull request runs the checks; a merge to `main` deploys the proxy and then
+publishes the client if its version changed.
 
 Change `name` and the custom-domain `routes` in `wrangler.jsonc` to your own.
 Develop locally with `bun run dev`, the same workerd runtime as production.
@@ -175,11 +176,11 @@ deployment; see `e2e/README.md`.
 
 - WebSocket-stripping firewalls only. This tunnels the Convex sync WebSocket
   (live queries, mutations, the `Authenticate` frame). The Convex client still
-  talks plain HTTPS straight to `*.convex.cloud` for other paths, including
+  talks plain HTTPS straight to the deployment host for other paths, including
   `@convex-dev/auth`'s background token refresh (a direct `POST /api/action`
   through an internal `ConvexHttpClient` the transport swap can't reach). That is
   fine for a firewall that strips the WebSocket `Upgrade` but allows HTTPS. A
-  firewall that blocks the `convex.cloud` domain outright leaves the app
+  firewall that blocks that host outright leaves the app
   half-working: queries and mutations tunnel, but token refresh fails and the
   editor is silently logged out. Proxying `/api/*` is out of scope.
 - SSE buffering. The Worker sets `text/event-stream` with `x-accel-buffering: no`

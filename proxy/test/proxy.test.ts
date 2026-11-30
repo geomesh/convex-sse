@@ -88,6 +88,19 @@ describe("worker routing", () => {
     expect(res.status).toBe(403);
   });
 
+  it("rejects every backend when the allowlist is missing", async () => {
+    const allowed = env.ALLOWED_BACKENDS;
+    env.ALLOWED_BACKENDS = undefined;
+    try {
+      const res = await SELF.fetch(
+        `https://proxy.example/sse?sessionId=a&backend=${encodeURIComponent(BACKEND)}`,
+      );
+      expect(res.status).toBe(403);
+    } finally {
+      env.ALLOWED_BACKENDS = allowed;
+    }
+  });
+
   it("rejects /sse missing params with 400", async () => {
     const res = await SELF.fetch("https://proxy.example/sse?sessionId=a");
     expect(res.status).toBe(400);
@@ -96,6 +109,21 @@ describe("worker routing", () => {
   it("rejects /send without a session id with 400", async () => {
     const res = await SELF.fetch("https://proxy.example/send", { method: "POST" });
     expect(res.status).toBe(400);
+  });
+});
+
+describe("upstream", () => {
+  it("does not follow redirects away from the allowed backend", async () => {
+    const fetched = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(new Response(null, { status: 302, headers: { location: "https://x" } }));
+    const sse = await sessionStub("redirect").fetch(
+      `https://do/sse?sessionId=redirect&backend=${BACKEND}`,
+    );
+    const events = readEvents(sse);
+    expect((await events.next()).type).toBe("open");
+    expect((await events.next()).type).toBe("up_close");
+    expect(fetched.mock.calls[0]?.[1]).toMatchObject({ redirect: "manual" });
   });
 });
 
