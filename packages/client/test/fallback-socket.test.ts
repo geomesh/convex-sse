@@ -1,3 +1,4 @@
+import { BaseConvexClient } from "convex/browser";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFallbackWebSocketClass } from "../src/fallback-socket";
 
@@ -9,7 +10,7 @@ class FakeSocket {
   onclose: ((event: unknown) => void) | null = null;
   readyState = 0;
   sent: unknown[] = [];
-  closed = false;
+  closeCodes: (number | undefined)[] = [];
 
   constructor(readonly url: string) {
     (this.constructor as typeof FakeSocket).created.push(this);
@@ -21,7 +22,7 @@ class FakeSocket {
   message(data: string): void {
     this.onmessage?.({ type: "message", data });
   }
-  fail(): void {
+  refuse(): void {
     this.readyState = 3;
     this.onerror?.({ type: "error" });
     this.onclose?.({ type: "close", code: 1006 });
@@ -29,10 +30,13 @@ class FakeSocket {
   send(data: unknown): void {
     this.sent.push(data);
   }
-  close(): void {
-    this.closed = true;
-    this.readyState = 3;
-    this.onclose?.({ type: "close", code: 1000 });
+  close(code?: number): void {
+    this.closeCodes.push(code);
+    this.readyState = 2;
+    setTimeout(() => {
+      this.readyState = 3;
+      this.onclose?.({ type: "close", code: code ?? 1000 });
+    }, 0);
   }
 }
 
@@ -47,6 +51,7 @@ function setup() {
     native: Native as unknown as typeof WebSocket,
     proxied: Proxied as unknown as typeof WebSocket,
     openTimeoutMs: 3_000,
+    firstFrameTimeoutMs: 10_000,
     retryNativeAfterMs: 60_000,
   });
   const connect = () => {
@@ -55,10 +60,10 @@ function setup() {
     socket.onopen = () => events.push("open");
     socket.onmessage = (event) => events.push(`message:${event.data}`);
     socket.onerror = () => events.push("error");
-    socket.onclose = () => events.push("close");
+    socket.onclose = (event) => events.push(`close:${event.code}`);
     return { socket, events };
   };
-  return { Native, Proxied, connect };
+  return { Native, Proxied, Socket, connect };
 }
 
 beforeEach(() => {
@@ -73,19 +78,19 @@ describe("fallback socket", () => {
     const { Native, Proxied, connect } = setup();
     const { socket, events } = connect();
     Native.created[0]?.open();
-    Native.created[0]?.message("hello");
     socket.send("ping");
-    vi.advanceTimersByTime(10_000);
+    Native.created[0]?.message("pong");
+    vi.advanceTimersByTime(120_000);
 
-    expect(events).toEqual(["open", "message:hello"]);
+    expect(events).toEqual(["open", "message:pong"]);
     expect(Native.created[0]?.sent).toEqual(["ping"]);
     expect(Proxied.created).toHaveLength(0);
   });
 
-  it("switches to the proxy when the direct connection is refused, without reporting a failure", () => {
+  it("carries a refused attempt through the proxy without reporting a failure", () => {
     const { Native, Proxied, connect } = setup();
     const { socket, events } = connect();
-    Native.created[0]?.fail();
+    Native.created[0]?.refuse();
     Proxied.created[0]?.open();
     Proxied.created[0]?.message("hello");
 
@@ -93,62 +98,164 @@ describe("fallback socket", () => {
     expect(socket.readyState).toBe(1);
   });
 
-  it("switches to the proxy when the direct connection stays silent", () => {
+  it("tries the direct connection again after one refusal, and skips it after two in a row", () => {
+    const { Native, Proxied, connect } = setup();
+    connect();
+    Native.created[0]?.refuse();
+    Proxied.created[0]?.open();
+
+    connect();
+    expect(Native.created).toHaveLength(2);
+    Native.created[1]?.refuse();
+    Proxied.created[1]?.open();
+
+    connect();
+    expect(Native.created).toHaveLength(2);
+    expect(Proxied.created).toHaveLength(3);
+  });
+
+  it("starts the proxy beside a slow direct connection and keeps the first to open", () => {
+    const { Native, Proxied, connect } = setup();
+    const slow = connect();
+    vi.advanceTimersByTime(3_000);
+    expect(Proxied.created).toHaveLength(1);
+    Native.created[0]?.open();
+    Proxied.created[0]?.open();
+
+    expect(slow.events).toEqual(["open"]);
+    expect(Proxied.created[0]?.closeCodes).toHaveLength(1);
+
+    connect();
+    expect(Native.created).toHaveLength(2);
+  });
+
+  it("prefers the proxy for a while once it won, then tries the direct connection again", () => {
     const { Native, Proxied, connect } = setup();
     const { events } = connect();
     vi.advanceTimersByTime(3_000);
     Proxied.created[0]?.open();
+    Native.created[0]?.open();
 
-    expect(Native.created[0]?.closed).toBe(true);
     expect(events).toEqual(["open"]);
-  });
-
-  it("goes straight to the proxy afterwards, and tries the direct connection again later", () => {
-    const { Native, Proxied, connect } = setup();
-    connect();
-    Native.created[0]?.fail();
-    Proxied.created[0]?.open();
+    expect(Native.created[0]?.closeCodes).toHaveLength(1);
 
     connect();
     expect(Native.created).toHaveLength(1);
-    expect(Proxied.created).toHaveLength(2);
-
     vi.advanceTimersByTime(60_000);
     connect();
     expect(Native.created).toHaveLength(2);
   });
 
-  it("tries the direct connection again once the proxy cannot be reached", () => {
+  it("gives up a direct connection that answers nothing, and reconnects through the proxy", () => {
     const { Native, Proxied, connect } = setup();
-    const { events } = connect();
-    Native.created[0]?.fail();
-    Proxied.created[0]?.fail();
-    expect(events).toEqual(["error", "close"]);
+    const { socket, events } = connect();
+    Native.created[0]?.open();
+    socket.send("connect");
+    vi.advanceTimersByTime(10_000);
+    vi.advanceTimersByTime(1);
 
+    expect(events).toEqual(["open", "close:4000"]);
     connect();
-    expect(Native.created).toHaveLength(2);
-  });
-
-  it("uses the proxy after two direct connections that opened and never carried a frame", () => {
-    const { Native, Proxied, connect } = setup();
-    for (const index of [0, 1]) {
-      connect();
-      Native.created[index]?.open();
-      Native.created[index]?.fail();
-    }
-    connect();
-
-    expect(Native.created).toHaveLength(2);
     expect(Proxied.created).toHaveLength(1);
   });
 
-  it("closes without falling back when the caller closes before the connection opens", () => {
-    const { Proxied, connect } = setup();
+  it("only waits for the first frame, however long later answers take", () => {
+    const { Native, connect } = setup();
+    const { socket, events } = connect();
+    Native.created[0]?.open();
+    socket.send("connect");
+    Native.created[0]?.message("first");
+    socket.send("slow request");
+    vi.advanceTimersByTime(120_000);
+
+    expect(events).toEqual(["open", "message:first"]);
+  });
+
+  it("reports one failure when neither path opens, and starts direct next time", () => {
+    const { Native, Proxied, connect } = setup();
+    const { socket, events } = connect();
+    Native.created[0]?.refuse();
+    Proxied.created[0]?.refuse();
+
+    expect(events).toEqual(["error", "close:1006"]);
+    expect(socket.readyState).toBe(3);
+    connect();
+    expect(Native.created).toHaveLength(2);
+  });
+
+  it("reports a failure when the proxy cannot even be started", async () => {
+    const { Native } = setup();
+    const Socket = createFallbackWebSocketClass({
+      native: Native as unknown as typeof WebSocket,
+      proxied: class {
+        constructor() {
+          throw new Error("no EventSource");
+        }
+      } as unknown as typeof WebSocket,
+    });
+    const socket = new Socket("wss://backend/sync");
+    const events: string[] = [];
+    socket.onerror = () => events.push("error");
+    socket.onclose = (event) => events.push(`close:${event.code}`);
+    Native.created[0]?.refuse();
+    await Promise.resolve();
+
+    expect(events).toEqual(["error", "close:1006"]);
+    expect(socket.readyState).toBe(3);
+  });
+
+  it("closes without falling back when the caller closes before anything opened", () => {
+    const { Native, Proxied, connect } = setup();
     const { socket, events } = connect();
     socket.close();
     vi.advanceTimersByTime(10_000);
 
-    expect(events).toEqual(["close"]);
+    expect(events).toEqual(["close:1000"]);
+    expect(Native.created[0]?.closeCodes).toHaveLength(1);
     expect(Proxied.created).toHaveLength(0);
+  });
+
+  it("ends an attempt quietly once a newer one has replaced it", () => {
+    const { Native, Proxied, connect } = setup();
+    const dropped = connect();
+    dropped.socket.onopen = () => dropped.socket.close();
+    connect();
+    vi.advanceTimersByTime(3_000);
+
+    expect(dropped.events).toEqual(["close:1006"]);
+    expect(Native.created[0]?.closeCodes).toHaveLength(1);
+    expect(Proxied.created).toHaveLength(1);
+
+    connect();
+    expect(Native.created).toHaveLength(3);
+  });
+
+  it("calls the handlers assigned at the time of the event", () => {
+    const { Native, connect } = setup();
+    const { socket, events } = connect();
+    socket.onopen = () => events.push("reassigned");
+    Native.created[0]?.open();
+
+    expect(events).toEqual(["reassigned"]);
+  });
+});
+
+describe("driven by the Convex client", () => {
+  it("moves a direct connection that opens and then stalls to the proxy", async () => {
+    const { Native, Proxied, Socket } = setup();
+    const client = new BaseConvexClient("https://app.convex.geomesh.de", () => {}, {
+      webSocketConstructor: Socket,
+      unsavedChangesWarning: false,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+    Native.created[0]?.open();
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(Native.created).toHaveLength(1);
+    expect(Proxied.created.length).toBeGreaterThan(0);
+    Proxied.created.at(-1)?.open();
+    const closed = client.close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await closed;
   });
 });

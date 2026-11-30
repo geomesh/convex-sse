@@ -27,6 +27,7 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "convex": "1.51.0",
     "dts-bundle-generator": "10.0.0",
     "vitest": "5.1.2"
   }

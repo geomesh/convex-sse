@@ -1,8 +1,27 @@
 import { describe, expect, it } from "vitest";
 import { createConvexWebSocket, readTransportOverride } from "../src/transport";
 
-const Native = class {} as unknown as typeof WebSocket;
-const base = { proxyUrl: "https://proxy.example", nativeWebSocket: Native };
+function setup() {
+  const opened: string[] = [];
+  const Native = class {
+    close(): void {}
+    constructor() {
+      opened.push("native");
+    }
+  } as unknown as typeof WebSocket;
+  const EventSourceCtor = class {
+    close(): void {}
+    constructor() {
+      opened.push("proxy");
+    }
+  } as unknown as typeof EventSource;
+  const options = {
+    proxyUrl: "https://proxy.example",
+    nativeWebSocket: Native,
+    proxiedDeps: { EventSourceCtor },
+  };
+  return { opened, Native, options };
+}
 
 describe("readTransportOverride", () => {
   it("reads ?transport=proxy", () => {
@@ -15,20 +34,40 @@ describe("readTransportOverride", () => {
 
 describe("createConvexWebSocket", () => {
   it("leaves Convex on its own WebSocket when no proxy is configured", () => {
-    expect(createConvexWebSocket({ nativeWebSocket: Native, search: "?transport=proxy" })).toBe(
-      undefined,
-    );
+    const { options } = setup();
+    expect(createConvexWebSocket({ ...options, proxyUrl: undefined })).toBe(undefined);
+  });
+
+  it("rejects a proxy address that is not a URL", () => {
+    const { options } = setup();
+    expect(() => createConvexWebSocket({ ...options, proxyUrl: "ws-proxy.example" })).toThrow();
+  });
+
+  it("stays direct in a browser without EventSource", () => {
+    const { Native, options } = setup();
+    expect(createConvexWebSocket({ ...options, proxiedDeps: {}, search: "" })).toBe(Native);
   });
 
   it("returns the direct constructor for ?transport=native", () => {
-    expect(createConvexWebSocket({ ...base, search: "?transport=native" })).toBe(Native);
+    const { Native, options } = setup();
+    expect(createConvexWebSocket({ ...options, search: "?transport=native" })).toBe(Native);
   });
 
-  it("returns a constructor of its own otherwise", () => {
-    const fallback = createConvexWebSocket({ ...base, search: "" });
-    const forced = createConvexWebSocket({ ...base, search: "?transport=proxy" });
-    expect(fallback).not.toBe(Native);
-    expect(forced).not.toBe(Native);
-    expect(forced).not.toBe(fallback);
+  it("starts with the direct connection by default", () => {
+    const { opened, options } = setup();
+    const Socket = createConvexWebSocket({ ...options, search: "" });
+    if (!Socket) throw new Error("expected a constructor");
+    new Socket("wss://backend/sync").close();
+
+    expect(opened).toEqual(["native"]);
+  });
+
+  it("goes straight to the proxy for ?transport=proxy", () => {
+    const { opened, options } = setup();
+    const Socket = createConvexWebSocket({ ...options, search: "?transport=proxy" });
+    if (!Socket) throw new Error("expected a constructor");
+    new Socket("wss://backend/sync").close();
+
+    expect(opened).toEqual(["proxy"]);
   });
 });
