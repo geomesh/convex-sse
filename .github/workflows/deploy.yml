@@ -37,35 +37,3 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           workingDirectory: proxy
           command: deploy
-
-  publish:
-    needs: deploy
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.4.0
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-      - run: bun install --frozen-lockfile
-      - run: bun run build
-
-      - name: Publish the client when its version changed
-        working-directory: packages/client
-        run: |
-          name=$(jq -r .name package.json)
-          local=$(jq -r .version package.json)
-          remote=$(npm view "$name" version)
-          if [ "$local" != "$remote" ]; then
-            npm publish --access public --provenance
-          else
-            echo "Skipping $name@$local (already published)"
-          fi

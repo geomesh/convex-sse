@@ -92,10 +92,12 @@ describe("worker routing", () => {
     const allowed = env.ALLOWED_BACKENDS;
     env.ALLOWED_BACKENDS = undefined;
     try {
-      const res = await SELF.fetch(
-        `https://proxy.example/sse?sessionId=a&backend=${encodeURIComponent(BACKEND)}`,
-      );
-      expect(res.status).toBe(403);
+      for (const backend of [BACKEND, "wss://happy.convex.cloud/api/1.38.0/sync"]) {
+        const res = await SELF.fetch(
+          `https://proxy.example/sse?sessionId=a&backend=${encodeURIComponent(backend)}`,
+        );
+        expect(res.status).toBe(403);
+      }
     } finally {
       env.ALLOWED_BACKENDS = allowed;
     }
@@ -124,6 +126,7 @@ describe("upstream", () => {
     expect((await events.next()).type).toBe("open");
     expect((await events.next()).type).toBe("up_close");
     expect(fetched.mock.calls[0]?.[1]).toMatchObject({ redirect: "manual" });
+    await events.cancel();
   });
 });
 

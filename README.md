@@ -134,8 +134,9 @@ The committed value is `*.convex.geomesh.de`, our Convex custom domains, so an a
 uses the proxy once its deployment has such a domain. Any origin may call the
 proxy: sessions carry no cookies, and the allowlist decides what it reaches.
 
-A pull request runs the checks; a merge to `main` deploys the proxy and then
-publishes the client if its version changed.
+A pull request runs the checks; a merge to `main` deploys the proxy. A change to
+the client's `package.json` on `main` publishes the client when npm does not
+have that version yet.
 
 Change `name` and the custom-domain `routes` in `wrangler.jsonc` to your own.
 Develop locally with `bun run dev`, the same workerd runtime as production.
