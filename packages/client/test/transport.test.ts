@@ -1,44 +1,28 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import {
-  convexSyncUrl,
-  createConvexTransport,
-  pickWebSocketConstructor,
-  readTransportOverride,
-} from "../src/transport";
+import type { ServerEvent } from "@geomesh/convex-sse-protocol";
+import { describe, expect, it, vi } from "vitest";
+import { createConvexWebSocket, readTransportOverride } from "../src/transport";
 
-const Proxied = class {} as unknown as typeof WebSocket;
-
-function fakeWs(behavior: "open" | "error" | "close" | "dead"): typeof WebSocket {
-  return class {
-    onopen: (() => void) | null = null;
-    onerror: (() => void) | null = null;
-    onclose: (() => void) | null = null;
-    constructor(public url: string) {
-      if (behavior === "open") setTimeout(() => this.onopen?.(), 0);
-      if (behavior === "error") setTimeout(() => this.onerror?.(), 0);
-      if (behavior === "close") setTimeout(() => this.onclose?.(), 0);
+function setup() {
+  const opened: string[] = [];
+  const Native = class {
+    close(): void {}
+    constructor() {
+      opened.push("native");
     }
-    close() {}
   } as unknown as typeof WebSocket;
+  const EventSourceCtor = class {
+    close(): void {}
+    constructor() {
+      opened.push("proxy");
+    }
+  } as unknown as typeof EventSource;
+  const options = {
+    proxyUrl: "https://proxy.example",
+    nativeWebSocket: Native,
+    proxiedDeps: { EventSourceCtor },
+  };
+  return { opened, Native, options };
 }
-
-afterEach(() => {
-  vi.unstubAllGlobals();
-  vi.restoreAllMocks();
-});
-
-describe("convexSyncUrl", () => {
-  it("maps https deployment to the wss sync path", () => {
-    expect(convexSyncUrl("https://happy.convex.cloud", "1.38.0")).toBe(
-      "wss://happy.convex.cloud/api/1.38.0/sync",
-    );
-  });
-  it("maps http to ws for local dev", () => {
-    expect(convexSyncUrl("http://127.0.0.1:3210", "1.38.0")).toBe(
-      "ws://127.0.0.1:3210/api/1.38.0/sync",
-    );
-  });
-});
 
 describe("readTransportOverride", () => {
   it("reads ?transport=proxy", () => {
@@ -49,104 +33,112 @@ describe("readTransportOverride", () => {
   });
 });
 
-describe("pickWebSocketConstructor", () => {
-  const base = { probeUrl: "wss://dep.convex.cloud/api/1/sync", proxiedWebSocket: Proxied };
-
-  it("returns native when the probe opens", async () => {
-    const result = await pickWebSocketConstructor({ ...base, nativeWebSocket: fakeWs("open") });
-    expect(result).not.toBe(Proxied);
+describe("createConvexWebSocket", () => {
+  it("leaves Convex on its own WebSocket when no proxy is configured", () => {
+    const { options } = setup();
+    expect(createConvexWebSocket({ ...options, proxyUrl: undefined })).toBe(undefined);
   });
 
-  it("falls back to proxy when the probe errors", async () => {
-    const result = await pickWebSocketConstructor({ ...base, nativeWebSocket: fakeWs("error") });
-    expect(result).toBe(Proxied);
+  it("rejects a proxy address that is not a URL", () => {
+    const { options } = setup();
+    expect(() => createConvexWebSocket({ ...options, proxyUrl: "ws-proxy.example" })).toThrow(
+      "http or https",
+    );
+    expect(() => createConvexWebSocket({ ...options, proxyUrl: "mailto:proxy@example" })).toThrow();
   });
 
-  it("falls back to proxy via onclose, not the timeout", async () => {
-    vi.useFakeTimers();
-    try {
-      const p = pickWebSocketConstructor({
-        ...base,
-        nativeWebSocket: fakeWs("close"),
-        timeoutMs: 10_000,
-      });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(await p).toBe(Proxied);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("falls back to proxy when the probe times out", async () => {
-    const result = await pickWebSocketConstructor({
-      ...base,
-      nativeWebSocket: fakeWs("dead"),
-      timeoutMs: 10,
-    });
-    expect(result).toBe(Proxied);
-  });
-
-  it("honors an explicit override without probing", async () => {
-    const native = fakeWs("dead");
-    expect(
-      await pickWebSocketConstructor({ ...base, nativeWebSocket: native, override: "native" }),
-    ).toBe(native);
-    expect(
-      await pickWebSocketConstructor({ ...base, nativeWebSocket: native, override: "proxy" }),
-    ).toBe(Proxied);
-  });
-
-  it("warns only when the probe falls back to the proxy", async () => {
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-
-    await pickWebSocketConstructor({ ...base, nativeWebSocket: fakeWs("open") });
-    expect(warn).not.toHaveBeenCalled();
-
-    await pickWebSocketConstructor({ ...base, nativeWebSocket: fakeWs("dead"), override: "proxy" });
-    expect(warn).not.toHaveBeenCalled();
-
-    await pickWebSocketConstructor({ ...base, nativeWebSocket: fakeWs("error") });
-    expect(warn).toHaveBeenCalledOnce();
-  });
-});
-
-describe("createConvexTransport", () => {
-  const base = { convexUrl: "https://dep.convex.cloud", version: "1.38.0" };
-
-  it("returns undefined when no proxy is configured", async () => {
-    expect(await createConvexTransport({ ...base })).toBeUndefined();
-  });
-
-  it("honors ?transport=proxy without probing", async () => {
-    vi.stubGlobal("WebSocket", fakeWs("dead"));
-    const result = await createConvexTransport({
-      ...base,
-      proxyUrl: "https://proxy.example",
+  it("reports a proxy that cannot be started as a failed connection, also when forced", async () => {
+    const { options } = setup();
+    const EventSourceCtor = class {
+      constructor() {
+        throw new Error("blocked");
+      }
+    } as unknown as typeof EventSource;
+    const Socket = createConvexWebSocket({
+      ...options,
+      proxiedDeps: { EventSourceCtor },
       search: "?transport=proxy",
     });
-    expect(typeof result).toBe("function");
-    expect(result).not.toBe(globalThis.WebSocket);
+    if (!Socket) throw new Error("expected a constructor");
+    const socket = new Socket("wss://backend/sync");
+    const events: string[] = [];
+    socket.onclose = () => events.push("close");
+    await Promise.resolve();
+
+    expect(events).toEqual(["close"]);
   });
 
-  it("probes and selects native on an open network", async () => {
-    const native = fakeWs("open");
-    vi.stubGlobal("WebSocket", native);
-    const result = await createConvexTransport({
-      ...base,
-      proxyUrl: "https://proxy.example",
+  it("rests a proxy that answered and then cannot send", async () => {
+    vi.useFakeTimers();
+    const streams: { onmessage: ((event: { data: string }) => void) | null }[] = [];
+    const EventSourceCtor = class {
+      onmessage: ((event: { data: string }) => void) | null = null;
+      constructor() {
+        streams.push(this);
+      }
+      close(): void {}
+    } as unknown as typeof EventSource;
+    const deliver = (event: ServerEvent) =>
+      streams[0]?.onmessage?.({ data: JSON.stringify(event) });
+    const { opened, options } = setup();
+    let posts = 0;
+    const Socket = createConvexWebSocket({
+      ...options,
       search: "",
+      proxiedDeps: {
+        EventSourceCtor,
+        fetch: (async () => ({ ok: posts++ === 0, status: 503 })) as unknown as typeof fetch,
+      },
     });
-    expect(result).toBe(native);
+    if (!Socket) throw new Error("expected a constructor");
+    const socket = new Socket("wss://backend/sync");
+    const events: string[] = [];
+    socket.onopen = () => events.push("open");
+    socket.onclose = (event) => events.push(`close:${event.code}`);
+    vi.advanceTimersByTime(3_000);
+    deliver({ type: "open", secret: "secret" });
+    deliver({ type: "up_open" });
+    deliver({ type: "msg", data: '{"type":"Ping"}' });
+    socket.send('{"type":"Connect"}');
+    await vi.advanceTimersByTimeAsync(0);
+    deliver({ type: "msg", data: '{"type":"Transition"}' });
+    socket.send('{"type":"Mutation"}');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toEqual(["open", "close:1006"]);
+
+    new Socket("wss://backend/sync");
+    vi.advanceTimersByTime(3_000);
+    vi.useRealTimers();
+
+    expect(opened).toEqual(["native", "native"]);
+    expect(streams).toHaveLength(1);
   });
 
-  it("probes and selects proxy behind a WS-stripping firewall", async () => {
-    vi.stubGlobal("WebSocket", fakeWs("error"));
-    const result = await createConvexTransport({
-      ...base,
-      proxyUrl: "https://proxy.example",
-      search: "",
-    });
-    expect(typeof result).toBe("function");
-    expect(result).not.toBe(globalThis.WebSocket);
+  it("stays direct in a browser without EventSource", () => {
+    const { Native, options } = setup();
+    expect(createConvexWebSocket({ ...options, proxiedDeps: {}, search: "" })).toBe(Native);
+  });
+
+  it("returns the direct constructor for ?transport=native", () => {
+    const { Native, options } = setup();
+    expect(createConvexWebSocket({ ...options, search: "?transport=native" })).toBe(Native);
+  });
+
+  it("starts with the direct connection by default", () => {
+    const { opened, options } = setup();
+    const Socket = createConvexWebSocket({ ...options, search: "" });
+    if (!Socket) throw new Error("expected a constructor");
+    new Socket("wss://backend/sync").close();
+
+    expect(opened).toEqual(["native"]);
+  });
+
+  it("goes straight to the proxy for ?transport=proxy", () => {
+    const { opened, options } = setup();
+    const Socket = createConvexWebSocket({ ...options, search: "?transport=proxy" });
+    if (!Socket) throw new Error("expected a constructor");
+    new Socket("wss://backend/sync").close();
+
+    expect(opened).toEqual(["proxy"]);
   });
 });

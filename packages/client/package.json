@@ -1,6 +1,6 @@
 {
   "name": "@geomesh/convex-sse",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "repository": {
     "type": "git",
     "url": "https://github.com/geomesh/convex-sse.git",
@@ -27,6 +27,7 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "convex": "1.51.0",
     "dts-bundle-generator": "10.0.0",
     "vitest": "5.1.2"
   }

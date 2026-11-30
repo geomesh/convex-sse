@@ -21,6 +21,7 @@ interface SocketEvent {
   code?: number;
   reason?: string;
   wasClean?: boolean;
+  sendFailed?: boolean;
   message?: string;
 }
 
@@ -109,6 +110,7 @@ export class SseSocket {
         this.secret = event.secret;
         break;
       case "up_open":
+        if (this.readyState !== this.CONNECTING) break;
         this.clearConnectTimer();
         this.readyState = this.OPEN;
         this.emit("open", {});
@@ -127,22 +129,22 @@ export class SseSocket {
     }
   }
 
-  private onTransportError(message: string): void {
+  private onTransportError(message: string, sendFailed = false): void {
     if (this.closeDispatched) return;
     // EventSource would auto-reconnect, but a fresh stream lacks this session's secret;
     // close hard and let Convex reconnect instead.
     this.emit("error", { message });
-    this.dispatchClose(1006, message, false);
+    this.dispatchClose(1006, message, false, sendFailed);
   }
 
-  private dispatchClose(code: number, reason: string, wasClean: boolean): void {
+  private dispatchClose(code: number, reason: string, wasClean: boolean, sendFailed = false): void {
     if (this.closeDispatched) return;
     this.closeDispatched = true;
     this.clearConnectTimer();
     this.readyState = this.CLOSED;
     this.es?.close();
     this.es = null;
-    this.emit("close", { code, reason, wasClean });
+    this.emit("close", { code, reason, wasClean, ...(sendFailed ? { sendFailed } : {}) });
   }
 
   private clearConnectTimer(): void {
@@ -173,7 +175,9 @@ export class SseSocket {
         body: JSON.stringify(body),
       })
       .then((res) => {
-        if (!res.ok) throw new Error(`proxy ${path} responded ${res.status}`);
+        if (res.ok) return;
+        // The proxy itself turned the frame down; a network error says nothing about the proxy.
+        this.onTransportError(`proxy ${path} responded ${res.status}`, path === "/send");
       })
       .catch((error) => this.onTransportError(String(error)));
   }

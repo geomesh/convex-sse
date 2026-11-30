@@ -120,6 +120,36 @@ describe("SseSocket", () => {
     s.ws.close();
   });
 
+  it("opens once, however often the proxy reports the backend as open", () => {
+    const s = setup();
+    let opened = 0;
+    s.ws.onopen = () => {
+      opened += 1;
+    };
+    open(s);
+    s.es().emit({ type: "up_open" });
+    expect(opened).toBe(1);
+    s.ws.close();
+  });
+
+  it("marks a close as a failed send only when the proxy turned the frame down", async () => {
+    const turnedDown = setup();
+    const closes: unknown[] = [];
+    turnedDown.ws.onclose = (event) => closes.push(event.sendFailed);
+    open(turnedDown);
+    turnedDown.setFail(true);
+    turnedDown.ws.send("x");
+    await flush();
+
+    const unreachable = setup({ parkUntilAbort: true, postMs: 1 });
+    unreachable.ws.onclose = (event) => closes.push(event.sendFailed);
+    open(unreachable);
+    unreachable.ws.send("x");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(closes).toEqual([true, undefined]);
+  });
+
   it("throws when send() is called before open", () => {
     const s = setup();
     expect(() => s.ws.send("x")).toThrow();
